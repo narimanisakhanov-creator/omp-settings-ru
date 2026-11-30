@@ -192,11 +192,9 @@ async function main(): Promise<void> {
       return { snapshots: input.snapshots.map(value => snapshotValue(value)), catalog: parseCatalogJSON(await Bun.file(join(root, "data", CATALOG_PATH)).text()) };
     });
     const requests: { messages: readonly { role: string; content: string }[]; bytes: string; sha256: string }[] = [];
-    const result = await translationStage("translate", () => translateCandidate({ candidateVersion: candidate.upstreamVersion, snapshots, catalog, request: async messages => {
-      const response = await requestModelJSON(messages);
+    const result = await translationStage("translate", () => translateCandidate({ candidateVersion: candidate.upstreamVersion, snapshots, catalog, request: requestModelJSON, onAccepted: async (messages, response) => {
       requests.push({ messages, bytes: response.bytes, sha256: response.sha256 });
       await writeArtifact(join(root, "requests.json"), requests);
-      return response;
     } }));
     await translationStage("output", async () => {
       await writeArtifact(join(root, "data", CATALOG_PATH), result.catalog);

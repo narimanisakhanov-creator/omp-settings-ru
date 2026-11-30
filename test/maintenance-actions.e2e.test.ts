@@ -494,6 +494,8 @@ test("fresh translation CLI writes strict catalog without invoking a semantic re
     expect(await invalid.exited).not.toBe(0);
     expect(invalidStderr).toBe("translate-failed:translate:translation-response-fields\n");
     expect(invalidStderr).not.toContain("fixture"); expect(invalidStderr).not.toContain("private-response");
+    expect(count).toBe(2);
+    expect(await Bun.file(join(bundle, "data/src/translations/ru-catalog.json")).text()).toBe(original);
     let httpFailure = false;
     await writeFile(join(bundle, "data/src/translations/ru-catalog.json"), original);
     await writeFile(join(bundle, "input.json"), JSON.stringify({ snapshots })); await writeBundleManifest(bundle, manifest(base));
@@ -504,6 +506,55 @@ test("fresh translation CLI writes strict catalog without invoking a semantic re
       expect(await new Response(failedRequest.stderr).text()).toBe("model-http-503\n"); expect(await failedRequest.exited).not.toBe(0);
       expect(httpFailure).toBe(true);
     } finally { failingServer.stop(true); }
+  } finally { server.stop(true); }
+}, 30000);
+
+test("translation CLI repairs literal drift once without publishing rejected drafts", async () => {
+  const root = await directory(); const bundle = join(root, "artifact"); await mkdir(join(bundle, "data/src/translations"), { recursive: true });
+  await writeFile(join(root, "maintenance.config.json"), JSON.stringify(rawPolicy));
+  const base = "a".repeat(40);
+  const source = { tab: "General", group: null, label: "Mode 5h", description: "Use --fast with 5h and 5h", warning: "Keep /tmp/file", options: [{ value: "on", label: "On 3", description: "Use `ABC`" }, { value: "off", label: "Off", description: null }] };
+  const snapshots = ["win32", "darwin", "linux"].map(platform => ({ version: "18.9.0", platform, settings: { fixture: { sourceHash: computeSourceHash(source), ...source } } }));
+  const original = JSON.stringify({ locale: "ru", settings: {} });
+  await writeFile(join(bundle, "data/src/translations/variant-review.json"), JSON.stringify({ schemaVersion: 1, variants: [] }));
+  const requests: { role: string; content: string }[][] = [];
+  let repeated = false;
+  const draft = { label: "Режим 5h", description: "Секретный черновик --fast и 6h `private-draft-payload`", warning: "Сохраните /tmp/file", options: { on: { label: "Включено 3", description: "Используйте `ABC`" }, off: { label: "Выключено" } } };
+  const corrected = { ...draft, description: "Используйте --fast с 5h и 5h" };
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+    const body = await request.json() as { messages: { role: string; content: string }[] };
+    requests.push(body.messages);
+    return Response.json({ choices: [{ message: { content: JSON.stringify(repeated || requests.length === 1 ? draft : corrected) } }] });
+  } });
+  const cli = join(import.meta.dir, "../scripts/maintenance-actions.ts");
+  const environment = { ...process.env, GITHUB_ACTIONS: "false", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "2", MAINTENANCE_BASE_SHA: base, MAINTENANCE_API_KEY: "model-fixture", MAINTENANCE_BASE_URL: server.url.href + "v1", MAINTENANCE_MODEL: "fixture", GH_TOKEN: undefined, GITHUB_TOKEN: undefined, MAINTENANCE_GH_TOKEN: undefined };
+  try {
+    await writeFile(join(bundle, "data/src/translations/ru-catalog.json"), original);
+    await writeFile(join(bundle, "input.json"), JSON.stringify({ snapshots })); await writeBundleManifest(bundle, manifest(base));
+    const child = Bun.spawn([process.execPath, cli, "translate", "--bundle", bundle], { cwd: root, env: environment, stdout: "pipe", stderr: "pipe" });
+    const stderr = await new Response(child.stderr).text(); expect(await child.exited, stderr).toBe(0);
+    expect(requests).toHaveLength(2);
+    const first = JSON.parse(requests[0]![1]!.content);
+    expect(first.requiredTechnicalLiterals).toEqual({ label: ["5h"], description: ["--fast", "5h"], warning: ["/tmp/file"], options: { on: { label: ["3"], description: ["`ABC`"] }, off: { label: [] } } });
+    const feedback = JSON.parse(requests[1]![1]!.content).literalMismatch;
+    expect(feedback).toEqual({ path: "fixture:description", expected: ["--fast", "5h"] });
+    expect(JSON.stringify(requests[1])).not.toContain("Секретный черновик");
+    expect(JSON.stringify(requests[1])).not.toContain("private-draft-payload");
+    const catalog = await Bun.file(join(bundle, "data/src/translations/ru-catalog.json")).json();
+    expect(catalog.settings.fixture.variants[0].description).toBe(corrected.description);
+    const audit = await Bun.file(join(bundle, "requests.json")).text();
+    expect(audit).toContain(corrected.description); expect(audit).not.toContain("Секретный черновик");
+    expect(audit).not.toContain("private-draft-payload");
+    expect(JSON.parse(audit)).toHaveLength(1);
+    expect((await validateBundle(bundle)).semanticReview).toBe("disabled");
+
+    repeated = true; requests.length = 0;
+    await writeFile(join(bundle, "data/src/translations/ru-catalog.json"), original);
+    await writeFile(join(bundle, "input.json"), JSON.stringify({ snapshots })); await writeBundleManifest(bundle, manifest(base));
+    const failed = Bun.spawn([process.execPath, cli, "translate", "--bundle", bundle], { cwd: root, env: environment, stdout: "pipe", stderr: "pipe" });
+    expect(await new Response(failed.stderr).text()).toBe("translate-failed:translate:translation-technical-literal-mismatch\n");
+    expect(await failed.exited).not.toBe(0); expect(requests).toHaveLength(2);
+    expect(await Bun.file(join(bundle, "data/src/translations/ru-catalog.json")).text()).toBe(original);
   } finally { server.stop(true); }
 }, 30000);
 
