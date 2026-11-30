@@ -1,3 +1,11 @@
+## 0.43.0
+
+OMP 19.3.0 → 19.4.0.
+
+- Новые настройки на русском: 3 — Действия \(судья выбирает, куда нажать\) (`act.enabled`), Значок провайдера (`composer.providerIcon`), Обрамлять блоки кода (`tui.codeFrame`).
+- Обновлены переводы изменившихся настроек: 5 — Завершение фоновых процессов (`bash.reapBackground`), Замораживать вкладки браузера при завершении хода (`browser.freezeOnTurnEnd`), Кэш просмотров GitHub (`github.cache.enabled`), Жёсткий TTL кэша GitHub (`github.cache.hardTtlSec`); ещё 1.
+- Покрытие: 19.2.1 487/487, 19.3.0 499/499, 19.4.0 502/502. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.43.0/upgrade-report.md).
+
 ## 0.42.0
 
 OMP 19.2.1 → 19.3.0.
