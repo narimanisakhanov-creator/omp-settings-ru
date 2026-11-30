@@ -1,3 +1,12 @@
+## 0.42.0
+
+OMP 19.2.1 → 19.3.0.
+
+- Новые настройки на русском: 18 — Codex: спасение сбросов перед истечением срока (`codexResets.expirySalvage`), Передача \(Handoff\): тайм-аут (`compaction.handoffTimeoutSeconds`), Активность инструментов (`display.toolActivity`), Тайм-аут find (`find.timeoutMs`); ещё 14.
+- Обновлены переводы изменившихся настроек: 21 — Пробуждать режим печати по результатам заданий (`async.printWake`), Провайдеры с возобновлённой работой (`auth.unpausedProviders`), Автозагрузка direnv (`bash.direnv`), Тайм-аут загрузки direnv \(мс\) (`bash.direnvLoadTimeoutMs`); ещё 17.
+- Больше не доступны в OMP 19.3.0: 6 настроек; исторические переводы сохранены.
+- Покрытие: 19.2.0 486/486, 19.2.1 487/487, 19.3.0 499/499. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.42.0/upgrade-report.md).
+
 ## 0.41.0
 
 OMP 19.2.0 → 19.2.1.
