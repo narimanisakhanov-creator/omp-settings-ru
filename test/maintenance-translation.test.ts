@@ -62,6 +62,47 @@ describe("candidate translation", () => {
       await expect(translate(translated.replace(path, "удалено"))).rejects.toThrow("translation-technical-literal-mismatch:voice:description");
     }
   });
+  test("translates prose around code fences while preserving inline literals", async () => {
+    const codeFrame = { tab: "appearance", group: null, label: "Code frame", description: "Show a frame around code blocks between ``` markers instead of hiding the ``` markers. Keep `src/file.ts` and `30s` unchanged.", warning: null, options: null };
+    const codeSnapshot: BaselineSnapshot = { version: "18.21.0", platform: "linux", settings: { "tui.codeFrame": { ...codeFrame, sourceHash: computeSourceHash(codeFrame) } } };
+    const translated = "Показывать рамку вокруг блоков кода между маркерами ``` вместо скрытия маркеров ```. Сохранять `src/file.ts` и `30s` без изменений.";
+    const result = await translateCandidate({ candidateVersion: "18.21.0", snapshots: [codeSnapshot], catalog: empty, request: async () => response({ label: "Рамка кода", description: translated }) });
+    expect(result.catalog.settings["tui.codeFrame"]!.variants[0]!.description).toBe(translated);
+  });
+
+  test("rejects missing or changed fence delimiters and changed inline code", async () => {
+    const codeFrame = { tab: "appearance", group: null, label: "Code frame", description: "Show a frame around code blocks between ``` markers instead of hiding the ``` markers. Keep `src/file.ts` and `30s` unchanged.", warning: null, options: null };
+    const codeSnapshot: BaselineSnapshot = { version: "18.21.0", platform: "linux", settings: { "tui.codeFrame": { ...codeFrame, sourceHash: computeSourceHash(codeFrame) } } };
+    const translated = "Показывать рамку вокруг блоков кода между маркерами ``` вместо скрытия маркеров ```. Сохранять `src/file.ts` и `30s` без изменений.";
+    for (const description of [translated.replace("```", ""), translated.replace("```", "``"), translated.replace("`src/file.ts`", "`src/other.ts`"), translated.replace("`30s`", "`31s`")]) {
+      await expect(translateCandidate({ candidateVersion: "18.21.0", snapshots: [codeSnapshot], catalog: empty, request: async () => response({ label: "Рамка кода", description }) })).rejects.toThrow("translation-technical-literal-mismatch:tui.codeFrame:description");
+    }
+  });
+  test("preserves code inside double-backtick spans", async () => {
+    const code = { tab: "appearance", group: null, label: "Code", description: "Show ``literal code`` in the frame.", warning: null, options: null };
+    const codeSnapshot: BaselineSnapshot = { version: "18.21.0", platform: "linux", settings: { code: { ...code, sourceHash: computeSourceHash(code) } } };
+    const translate = (description: string) => translateCandidate({ candidateVersion: "18.21.0", snapshots: [codeSnapshot], catalog: empty, request: async () => response({ label: "Код", description }) });
+    const translated = "Показывать ``literal code`` в рамке.";
+    expect((await translate(translated)).catalog.settings.code!.variants[0]!.description).toBe(translated);
+    await expect(translate("Показывать ``изменённый код`` в рамке.")).rejects.toThrow("translation-technical-literal-mismatch:code:description");
+  });
+  test("preserves complete double-backtick code containing single backticks", async () => {
+    const code = { tab: "appearance", group: null, label: "Code", description: "Show ``foo `bar` baz`` in the frame.", warning: null, options: null };
+    const codeSnapshot: BaselineSnapshot = { version: "18.21.0", platform: "linux", settings: { code: { ...code, sourceHash: computeSourceHash(code) } } };
+    const translate = (description: string) => translateCandidate({ candidateVersion: "18.21.0", snapshots: [codeSnapshot], catalog: empty, request: async () => response({ label: "Код", description }) });
+    const translated = "Показывать ``foo `bar` baz`` в рамке.";
+    expect((await translate(translated)).catalog.settings.code!.variants[0]!.description).toBe(translated);
+    await expect(translate("Показывать ``changed `bar` baz`` в рамке.")).rejects.toThrow("translation-technical-literal-mismatch:code:description");
+    await expect(translate("Показывать ``foo `bar` changed`` в рамке.")).rejects.toThrow("translation-technical-literal-mismatch:code:description");
+  });
+
+  test("does not pair double delimiters across a triple fence", async () => {
+    const code = { tab: "appearance", group: null, label: "Code", description: "Use `` before the ``` fence and `` afterwards.", warning: null, options: null };
+    const codeSnapshot: BaselineSnapshot = { version: "18.21.0", platform: "linux", settings: { code: { ...code, sourceHash: computeSourceHash(code) } } };
+    const translated = "Использовать `` перед ограждением ``` и `` после него.";
+    const result = await translateCandidate({ candidateVersion: "18.21.0", snapshots: [codeSnapshot], catalog: empty, request: async () => response({ label: "Код", description: translated }) });
+    expect(result.catalog.settings.code!.variants[0]!.description).toBe(translated);
+  });
   test("reuses existing translation and extends platforms without any model calls", async () => {
     const existing: LocalePack = { locale: "ru", settings: { "test.mode": { variants: [{ sourceHash: hash, label: "Режим", description: "Выберите {value}", warning: "Используйте {value} осторожно", options: { on: { label: "Вкл", description: "Включить {value}" }, off: { label: "Выкл" } }, platforms: ["win32"], observedIn: ["18.8.7"] }] } } };
     const calls: ModelMessage[][] = [];
