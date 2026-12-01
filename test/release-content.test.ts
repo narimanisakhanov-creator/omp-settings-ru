@@ -245,7 +245,7 @@ describe("renderTranslationUpdate: новые и обновлённые пере
       .toContain("Новые настройки на русском: 1 — Предсказания композера (`composer.predictions`).");
     expect(changelogSection.match(/Новые настройки на русском/g)).toHaveLength(1);
     expect(changelogSection).not.toContain("Обновлены переводы");
-    expect(changelogSection).not.toContain("Расширена доступность");
+    expect(changelogSection).not.toContain("Переводы стали доступны на новых платформах");
     expect(report).toContain("## Новые настройки на русском (1)");
     expect(report)
       .toContain(`| Предсказания композера | \`composer.predictions\` | \`${H_PREDICTIONS}\` | win32, linux, darwin |`);
@@ -261,7 +261,7 @@ describe("renderTranslationUpdate: новые и обновлённые пере
       currentSnapshots: snapshots(NEXT, { win32: settings }),
     }));
     expect(changelogSection)
-      .toContain("Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.");
+      .toContain("Новые переводы не потребовались: каталог подходит к исходным текстам этой версии.");
     expect(changelogSection).not.toContain("theme.dark");
     expect(report).not.toContain("Тёмная тема");
   });
@@ -293,7 +293,7 @@ describe("renderTranslationUpdate: новые и обновлённые пере
         linux: { "spelling.autocomplete": { sourceHash: H_SPELLING } },
       }),
     }));
-    expect(changelogSection).toContain("Расширена доступность существующих переводов на платформах: 1 настройка.");
+    expect(changelogSection).toContain("Переводы стали доступны на новых платформах: 1 настройка.");
     expect(changelogSection).not.toContain("Новые настройки на русском");
     expect(changelogSection).not.toContain("Обновлены переводы");
     expect(report).toContain("## Расширена доступность существующих переводов (1)");
@@ -305,7 +305,7 @@ describe("renderTranslationUpdate: новые и обновлённые пере
     const { changelogSection, report } = renderTranslationUpdate(makeInput({
       after: [entry("legacy.only", H_LEGACY, "Историческая настройка", ["win32"], [PREV])],
     }));
-    expect(changelogSection).toContain("Новых переводов не потребовалось;");
+    expect(changelogSection).toContain("Новые переводы не потребовались:");
     expect(changelogSection).not.toContain("legacy.only");
     expect(changelogSection).not.toContain("Историческая настройка");
     expect(report).not.toContain("Историческая настройка");
@@ -339,10 +339,10 @@ describe("renderTranslationUpdate: исчезнувшие настройки и 
   test("пустая дельта даёт честную строку вместо пустых пунктов", () => {
     const { changelogSection } = renderTranslationUpdate(makeInput());
     expect(changelogSection)
-      .toContain("- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.");
+      .toContain("- Новые переводы не потребовались: каталог подходит к исходным текстам этой версии.");
     expect(changelogSection).not.toContain("Новые настройки на русском");
     expect(changelogSection).not.toContain("Обновлены переводы");
-    expect(changelogSection).not.toContain("Расширена доступность");
+    expect(changelogSection).not.toContain("Переводы стали доступны на новых платформах");
     expect(changelogSection).not.toContain("Больше не доступны");
   });
 });
