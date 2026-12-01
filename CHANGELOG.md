@@ -1,10 +1,16 @@
+## 0.43.1
+
+Обновлены инструкции по установке, обновлению и удалению плагина. Перевод панели и поддерживаемые версии OMP не изменились.
+
+Покрытие на Windows, Linux и macOS: OMP 19.2.1 (487/487), 19.3.0 (499/499), 19.4.0 (502/502).
+
 ## 0.43.0
 
 OMP 19.3.0 → 19.4.0.
 
-- Новые настройки на русском: 3 — Действия \(судья выбирает, куда нажать\) (`act.enabled`), Значок провайдера (`composer.providerIcon`), Обрамлять блоки кода (`tui.codeFrame`).
-- Обновлены переводы изменившихся настроек: 5 — Завершение фоновых процессов (`bash.reapBackground`), Замораживать вкладки браузера при завершении хода (`browser.freezeOnTurnEnd`), Кэш просмотров GitHub (`github.cache.enabled`), Жёсткий TTL кэша GitHub (`github.cache.hardTtlSec`); ещё 1.
-- Покрытие: 19.2.1 487/487, 19.3.0 499/499, 19.4.0 502/502. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.43.0/upgrade-report.md).
+- Добавлены переводы трёх настроек: Действия \(судья выбирает, куда нажать\) (`act.enabled`), Значок провайдера (`composer.providerIcon`), Обрамлять блоки кода (`tui.codeFrame`).
+- Обновлены переводы пяти настроек, в том числе завершения фоновых процессов, заморозки вкладок браузера и кэша GitHub.
+- Покрытие: 19.2.1 487/487, 19.3.0 499/499, 19.4.0 502/502. [Список настроек](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.43.0/upgrade-report.md).
 
 ## 0.42.0
 
@@ -12,14 +18,14 @@ OMP 19.2.1 → 19.3.0.
 
 - Новые настройки на русском: 18 — Codex: спасение сбросов перед истечением срока (`codexResets.expirySalvage`), Передача \(Handoff\): тайм-аут (`compaction.handoffTimeoutSeconds`), Активность инструментов (`display.toolActivity`), Тайм-аут find (`find.timeoutMs`); ещё 14.
 - Обновлены переводы изменившихся настроек: 21 — Пробуждать режим печати по результатам заданий (`async.printWake`), Провайдеры с возобновлённой работой (`auth.unpausedProviders`), Автозагрузка direnv (`bash.direnv`), Тайм-аут загрузки direnv \(мс\) (`bash.direnvLoadTimeoutMs`); ещё 17.
-- Больше не доступны в OMP 19.3.0: 6 настроек; исторические переводы сохранены.
+- В OMP 19.3.0 больше нет шести настроек. Их переводы сохранены.
 - Покрытие: 19.2.0 486/486, 19.2.1 487/487, 19.3.0 499/499. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.42.0/upgrade-report.md).
 
 ## 0.41.0
 
 OMP 19.2.0 → 19.2.1.
 
-- Новые настройки на русском: 1 — Завершение фоновых процессов (`bash.reapBackground`).
+- Добавлен перевод настройки «Завершение фоновых процессов» (`bash.reapBackground`).
 - Покрытие: 19.1.1 483/483, 19.2.0 486/486, 19.2.1 487/487. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.41.0/upgrade-report.md).
 
 ## 0.40.0
@@ -35,7 +41,7 @@ OMP 19.1.1 → 19.2.0.
 OMP 19.1.0 → 19.1.1.
 
 - Новые настройки на русском: 2 — Перехват управления компьютером (`computer.takeover`), Бэкенд списка задач (`todo.backend`).
-- Больше не доступны в OMP 19.1.1: 1 настройка; исторические переводы сохранены.
+- В OMP 19.1.1 больше нет одной настройки. Её перевод сохранён.
 - Покрытие: 19.0.1 477/477, 19.1.0 482/482, 19.1.1 483/483. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.39.0/upgrade-report.md).
 
 ## 0.38.0
@@ -44,14 +50,14 @@ OMP 19.0.1 → 19.1.0.
 
 - Новые настройки на русском: 10 — Каталог установки Binary Ninja (`binja.installDir`), Python для Binary Ninja (`binja.python`), Модель магического редактирования (`edit.magic.model`), Остановка MCP при простое (`mcp.idleStopMinutes`); ещё 6.
 - Обновлены переводы изменившихся настроек: 12 — Ретранслятор браузера (`browser.relay`), URL ретранслятора браузера (`browser.relayUrl`), Авто QA (`dev.autoqa`), Дизассемблер (`disassembler.backend`); ещё 8.
-- Больше не доступны в OMP 19.1.0: 5 настроек; исторические переводы сохранены.
+- В OMP 19.1.0 больше нет пяти настроек. Их переводы сохранены.
 - Покрытие: 19.0.0 477/477, 19.0.1 477/477, 19.1.0 482/482. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.38.0/upgrade-report.md).
 
 ## 0.37.0
 
 OMP 19.0.0 → 19.0.1.
 
-- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.
+- Новые переводы не потребовались: каталог соответствует исходным текстам этой версии.
 - Покрытие: 18.22.2 471/471, 19.0.0 477/477, 19.0.1 477/477. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.37.0/upgrade-report.md).
 
 ## 0.36.0
@@ -66,7 +72,7 @@ OMP 18.22.2 → 19.0.0.
 
 OMP 18.22.1 → 18.22.2.
 
-- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.
+- Новые переводы не потребовались: каталог соответствует исходным текстам этой версии.
 - Покрытие: 18.22.0 468/468, 18.22.1 471/471, 18.22.2 471/471. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.35.0/upgrade-report.md).
 
 ## 0.34.0
@@ -97,14 +103,14 @@ OMP 18.20.3 → 18.21.0.
 
 ## Unreleased
 
-- Smoke проверки панели направляют стабильные OMP 19.2.x в современный интерфейс; неподдерживаемые версии отклоняются, выбор маршрута покрыт доменным тестом.
-- Нативный smoke не передаёт `--no-tools`, который в OMP 19.2.1 отключает обнаружение установленного расширения.
+- Smoke панели использует современный интерфейс для стабильных OMP 19.2.x и отклоняет неподдерживаемые версии; выбор маршрута покрыт доменным тестом.
+- Нативный smoke не передаёт `--no-tools`: в OMP 19.2.1 этот флаг отключает обнаружение установленного расширения.
 
-- Локальный watcher: каждый вызов `gh` ограничен 30 секундами; таймаут чтения (включая неудачный drain) и outcome download — `github-command-timeout` с exit 1 и без dispatch, таймаут dispatch остаётся `dispatch-uncertain` без второго POST. По таймауту owned дерево завершается bounded `taskkill /PID … /T /F` до direct `Kill()` fallback; гарантия ограничена живым корнем native `gh`/Scoop shim, который ждёт child.
-- Hosted translate: безопасный reason различает фиксированные коды ошибок валидатора без путей, option keys и текста ответа модели; прежний `translate-failed:translate:Error` скрывал точное правило отказа. Проверки переводов и durable-блокировки не изменены.
-- Классификатор технических литералов разрешает перевод Titlecase slash-пар обычных слов, сохраняя строгую защиту сокращений и явно оформленных путей.
-- Hosted prepare: безопасные stage-коды различают границу отказа; сбой очистки больше не скрывает первичную ошибку.
-- Экспорт реестра использует отдельный эксклюзивный JSON-файл вместо stdout; все потребители сохраняют строгий разбор и отказ при отсутствии результата.
+- Локальный watcher ограничивает каждый вызов `gh` 30 секундами. Тайм-аут чтения (включая неудачный drain) или outcome download возвращает `github-command-timeout` с exit 1 и без dispatch; тайм-аут dispatch остаётся `dispatch-uncertain`, без второго POST. Дерево owned процессов завершается через bounded `taskkill /PID … /T /F`, затем при необходимости через direct `Kill()`; гарантия ограничена живым корнем native `gh`/Scoop shim, который ждёт child.
+- Hosted translate различает фиксированные коды ошибок валидатора в безопасном reason, без путей, option keys и текста ответа модели. Ранее `translate-failed:translate:Error` скрывал точное правило отказа. Проверки переводов и durable-блокировки не изменены.
+- Классификатор технических литералов разрешает перевод Titlecase slash-пар обычных слов и по-прежнему защищает сокращения и явно оформленные пути.
+- Hosted prepare различает границу отказа безопасными stage-кодами; ошибка очистки не скрывает первичную ошибку.
+- Реестр экспортируется в отдельный эксклюзивный JSON-файл вместо stdout; потребители по-прежнему строго разбирают результат и отказывают при его отсутствии.
 
 ## 0.31.0
 
@@ -117,7 +123,7 @@ OMP 18.20.2 → 18.20.3.
 
 OMP 18.20.1 → 18.20.2.
 
-- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.
+- Новые переводы не потребовались: каталог соответствует исходным текстам этой версии.
 - Покрытие: 18.20.0 458/458, 18.20.1 462/462, 18.20.2 462/462. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.30.0/upgrade-report.md).
 
 ## 0.29.0
@@ -148,14 +154,14 @@ OMP 18.18.9 → 18.19.0.
 
 OMP 18.18.8 → 18.18.9.
 
-- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.
+- Новые переводы не потребовались: каталог соответствует исходным текстам этой версии.
 - Покрытие: 18.18.7 453/453, 18.18.8 453/453, 18.18.9 453/453. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.26.0/upgrade-report.md).
 
 ## 0.25.0
 
 OMP 18.18.7 → 18.18.8.
 
-- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.
+- Новые переводы не потребовались: каталог соответствует исходным текстам этой версии.
 - Покрытие: 18.18.6 450/450, 18.18.7 453/453, 18.18.8 453/453. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.25.0/upgrade-report.md).
 
 ## 0.24.0
@@ -177,14 +183,14 @@ OMP 18.18.5 → 18.18.6.
 
 OMP 18.18.4 → 18.18.5.
 
-- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.
+- Новые переводы не потребовались: каталог соответствует исходным текстам этой версии.
 - Покрытие: 18.18.3 450/450, 18.18.4 450/450, 18.18.5 450/450. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.22.0/upgrade-report.md).
 
 ## 0.21.0
 
 OMP 18.18.3 → 18.18.4.
 
-- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.
+- Новые переводы не потребовались: каталог соответствует исходным текстам этой версии.
 - Покрытие: 18.18.2 450/450, 18.18.3 450/450, 18.18.4 450/450. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.21.0/upgrade-report.md).
 
 ## 0.20.0
@@ -205,14 +211,14 @@ OMP 18.18.1 → 18.18.2.
 
 OMP 18.18.0 → 18.18.1.
 
-- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.
+- Новые переводы не потребовались: каталог соответствует исходным текстам этой версии.
 - Покрытие: 18.17.0 450/450, 18.18.0 450/450, 18.18.1 450/450. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.18.0/upgrade-report.md).
 
 ## 0.17.0
 
 OMP 18.17.0 → 18.18.0.
 
-- Новых переводов не потребовалось; существующий русский каталог подходит к исходным текстам этой версии.
+- Новые переводы не потребовались: каталог соответствует исходным текстам этой версии.
 - Покрытие: 18.16.0 438/438, 18.17.0 450/450, 18.18.0 450/450. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.17.0/upgrade-report.md).
 
 ## 0.16.0
@@ -262,16 +268,16 @@ OMP 18.13.3 → 18.14.0.
 
 ## Не выпущено
 
-- Живой getter описания без проверенной английской редакции больше не блокирует весь пак: такая настройка остаётся с сырым английским текстом, остальные применяются. Раньше `applyTranslations` отказывал целиком (`unsafe-property`), из-за чего новая настройка 18.16.0 `composer.predictionAlternatives` (getter без `descriptionSource`) валила `smoke`, а следом `verify` закрывал цикл durable-блоком.
-- Шаблон описания теперь хранит список принятых редакций: переписанная формулировка upstream больше не блокирует выпуск — при совпадении редакции подсказки клавиш подставляются вживую, при несовпадении перевод выходит по сырому тексту без `descriptionSource`. Раньше расхождение давало ложный `descriptionSource` и вечный `catalog-description-source-mismatch` на `verify` (18.14.0 не выпускалась из-за одного переписанного абзаца `tui.mouse`).
-- Локальный watcher читает outcome последнего завершённого прогона на текущем `base`: nonretryable `blocked` останавливает dispatch (decision `blocked`) вместо еженедельного потока падающих прогонов; ошибка чтения артефакта возвращает прежнее поведение.
-- `finalize` ставит тег на проверенный merge-коммит, который обязан быть предком `main`; сдвиг `main` между merge и тегом больше не блокирует выпуск (`merge-main-drift` был тупиком).
-- Прогон `check.yml` на `main` больше не отменяется новым пушем: он единственное exact-SHA доказательство для `finalize`. `discover` без `if` на `main` — dispatch с другой ветки теперь красный, а не «успешно пустой».
+- Если живой getter описания не имеет проверенной английской редакции, настройка остаётся с исходным английским текстом, а остальные переводы применяются. Ранее `applyTranslations` отказывал целиком (`unsafe-property`): getter без `descriptionSource` у `composer.predictionAlternatives` в 18.16.0 приводил к ошибке `smoke` и durable-блокировке после `verify`.
+- Шаблон описания хранит принятые редакции. При совпадении подсказки клавиш подставляются вживую, при несовпадении перевод выходит по сырому тексту без `descriptionSource`. Ранее расхождение давало ложный `descriptionSource` и постоянную ошибку `catalog-description-source-mismatch` на `verify`: выпуск 18.14.0 блокировался из-за переписанного абзаца `tui.mouse`.
+- Локальный watcher читает outcome последнего завершённого прогона на текущем `base`: nonretryable `blocked` останавливает dispatch с decision `blocked`. При ошибке чтения артефакта сохраняется прежнее поведение.
+- `finalize` ставит тег на проверенный merge-коммит, который должен быть предком `main`. Сдвиг `main` после merge больше не блокирует выпуск ошибкой `merge-main-drift`.
+- Новый пуш не отменяет прогон `check.yml` на `main`: он служит exact-SHA доказательством для `finalize`. `discover` без `if` на `main` делает dispatch с другой ветки ошибкой, а не пустым успешным прогоном.
 - Активная поддержка ограничена тремя проверенными stable-версиями OMP; прежние снимки и переводы сохранены как неизменяемый архив, без установки retired host aliases.
-- Очередь upstream догоняется последовательно, с exact-SHA CI, ограниченными повторами failed jobs и durable outcome-гейтом повторной подготовки.
+- Очередь upstream обрабатывается последовательно, с exact-SHA CI, ограниченными повторами failed jobs и durable outcome-гейтом повторной подготовки.
 - Общий suite вынесен в Linux job `shared`; девять host/platform jobs сохраняют совместимость и native distribution smoke.
-- Добавлены почасовой Windows watcher и installer своей Scheduled Task, глобальная hosted pause и проверка приватных артефактов tracked-дерева.
-- Обновлены README и реальные снимки из изолированной панели OMP 18.13.3. Версия plugin и опубликованные теги/выпуски этой инфраструктурной правкой не изменяются.
+- Добавлены почасовой Windows watcher с installer для Scheduled Task, глобальная hosted pause и проверка приватных артефактов tracked-дерева.
+- Обновлены README и снимки из изолированной панели OMP 18.13.3. Версия plugin и опубликованные теги и выпуски этой инфраструктурной правкой не изменяются.
 
 ## 0.10.0
 
@@ -313,37 +319,37 @@ OMP 18.8.7 → 18.12.6.
 
 ## [0.6.1](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/tag/v0.6.1) — 2026-10-24
 
-- хост-пакеты объявлены необязательными peer-зависимостями: плагин больше не тянет в свой payload копию хоста и её нативные модули, а использует штатный runtime-реестр OMP; это убирает разрешение `@oh-my-pi/pi-natives` из реестра в свежем home, из-за которого prepublication smoke падал на Linux без prebuilt-бинаря.
-- prepublication gate снова устанавливает именно проверенный draft-каталог (`--catalog`) нативным хостом до promote; source-режим как замена убран.
-- тест configured extension roots конфигурирует корень через CLI хоста и читает настройку в обеих формах ответа (`array` и `{value}`), поэтому матрица 18.8.0/18.8.4 снова зелёная.
+- Хост-пакеты объявлены необязательными peer-зависимостями: плагин использует штатный runtime-реестр OMP вместо копии хоста и нативных модулей в payload. Это устраняет разрешение `@oh-my-pi/pi-natives` из реестра в свежем home, из-за которого prepublication smoke падал на Linux без prebuilt-бинаря.
+- Prepublication gate устанавливает проверенный draft-каталог (`--catalog`) нативным хостом до promote; замена через source-режим убрана.
+- Тест configured extension roots задаёт корень через CLI хоста и читает настройку в обеих формах ответа (`array` и `{value}`); матрица 18.8.0/18.8.4 снова зелёная.
 
-- при fail-closed остановке перевода `translate.log` вкладывается в blocked-артефакт вместе с причиной; successful candidate bundle по-прежнему не содержит файлов вне манифеста.
-- глоссарий различает уровни заметок советника: `concern` переводится как «замечание», а не «проблема»; translator prompt требует использовать глоссы без замены синонимами.
-- independent reviewer отключён: модель-ревьюер не вызывается, `semanticReview` фиксируется как `disabled` в `candidate.json`, `proof.json` и `variant-review.json`, новые варианты не получают verdict и comparison, а `unreviewed-*` для них не считается провалом. Исторические `independently-confirmed` строки сохраняют свои comparison/evidence и продолжают проверяться; строгая схема, hashes, provenance и native gates не меняются. Semantic-ошибка нового перевода может уйти в выпуск.
-- verify использует read-only `GITHUB_TOKEN` только для metadata OMP release, поэтому анонимный GitHub API rate limit больше не блокирует проверку; candidate subprocess получают secret-free окружение.
+- При fail-closed остановке перевода `translate.log` вкладывается в blocked-артефакт вместе с причиной; successful candidate bundle по-прежнему не содержит файлов вне манифеста.
+- Глоссарий различает уровни заметок советника: `concern` переводится как «замечание», а не «проблема»; translator prompt требует использовать глоссы без синонимов.
+- Independent reviewer отключён: модель-ревьюер не вызывается, `semanticReview` фиксируется как `disabled` в `candidate.json`, `proof.json` и `variant-review.json`. Новые варианты не получают verdict и comparison, а `unreviewed-*` для них не считается провалом. Исторические `independently-confirmed` строки сохраняют comparison/evidence и продолжают проверяться; строгая схема, hashes, provenance и native gates не меняются. Semantic-ошибка нового перевода может попасть в выпуск.
+- Verify использует read-only `GITHUB_TOKEN` только для metadata OMP release, чтобы анонимный GitHub API rate limit не блокировал проверку; candidate subprocess получают окружение без секретов.
 
 ## [0.6.0](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/tag/v0.6.0) — 2026-10-24
 
-- стабильность проверок: устранены гонки в тестовых фикстурах измерения (общий cleanup удалял чужие root/registry), liveness-сэмплинг больше не смешивает argv завершившегося процесса с переиспользованным PID, а `prepareToolRoot` выполняет ровно одну установку без маскирующих повторов; полный `bun run check` проходит подряд без флаки.
-- гигиена репозитория: снимки хостов перенесены байт-в-байт в `test/fixtures/host-snapshots/` через единый модуль путей, `baseline/` и прочие внутренние артефакты больше не отслеживаются Git; добавлена регрессия на совпадение sha256 снимков с `supported-hosts.json`.
-- полный эффективный русский каталог материализован в `ru-catalog.json`: 410 путей, 424 варианта и 1269 платформенных идентичностей; сохранены исторические display hashes, macOS completion, все варианты `title.icons` и `tools.xdev`. Статический maintenance gate читает только строгий JSON, проверяет сохранность платформ/наблюдений и source-aware маркеры всех display-полей.
-- сопровождение перенесено в GitHub Actions с отдельными fresh runners discover/prepare/translate/verify/publish: модель получает только проверенные JSON-данные, а privileged publisher не исполняет candidate code. Каталог, review content, commit, bundle и patch связаны с originating run/attempt и точными SHA-256.
-- локальный controller/Orca/journal/precheck/report transport и его obsolete тесты удалены; `maintenance:actions` — единственная production-оркестрация, ручной pinned updater и внешний PTY smoke сохранены.
-- конечная version×platform матрица, исторические source/translation identity, exact-head CI и scoped PAT identity остаются обязательными gates. Версия плагина — следующий minor; PR хранит machine-readable identity для наблюдения merge/tag/release recovery без force refs. Production dispatch не выполнялся.
-- выпуск разделён на read-only proof и privileged job: release принимает только tag ref `vX.Y.Z`, проверяет dereferenced commit, package version, originating run и immutable artifact id/attempt, а draft догружает только отсутствующие assets и отказывает конфликтующим/чужим. marketplace-index сначала read-only перепроверяет успешный release run, assets и native distribution smoke на draft-каталоге, затем отдельный promote на trusted `main` вызывает существующий publisher и доказывает `latest`/`latest/download/marketplace.json`; forced refs и переписывание тегов не используются.
+- Устранены гонки в тестовых фикстурах измерения: общий cleanup удалял чужие root/registry. Liveness-сэмплинг больше не смешивает argv завершившегося процесса с переиспользованным PID, а `prepareToolRoot` выполняет одну установку без маскирующих повторов. Полный `bun run check` проходит подряд без флаки.
+- Снимки хостов перенесены байт-в-байт в `test/fixtures/host-snapshots/` через единый модуль путей; `baseline/` и другие внутренние артефакты больше не отслеживаются Git. Добавлена регрессия на совпадение sha256 снимков с `supported-hosts.json`.
+- Полный эффективный русский каталог сохранён в `ru-catalog.json`: 410 путей, 424 варианта и 1269 платформенных идентичностей. Сохранены исторические display hashes, macOS completion, все варианты `title.icons` и `tools.xdev`. Статический maintenance gate читает только строгий JSON, проверяет сохранность платформ и наблюдений и source-aware маркеры всех display-полей.
+- Сопровождение перенесено в GitHub Actions с отдельными fresh runners discover/prepare/translate/verify/publish: модель получает только проверенные JSON-данные, а privileged publisher не исполняет candidate code. Каталог, review content, commit, bundle и patch связаны с originating run/attempt и точными SHA-256.
+- Удалены локальный controller/Orca/journal/precheck/report transport и устаревшие тесты; `maintenance:actions` остаётся единственной production-оркестрацией. Ручной pinned updater и внешний PTY smoke сохранены.
+- Конечная version×platform матрица, исторические source/translation identity, exact-head CI и scoped PAT identity остаются обязательными gates. Версия плагина — следующий minor; PR хранит machine-readable identity для наблюдения merge/tag/release recovery без force refs. Production dispatch не выполнялся.
+- Выпуск разделён на read-only proof и privileged job: release принимает только tag ref `vX.Y.Z`, проверяет dereferenced commit, package version, originating run и immutable artifact id/attempt. Draft получает только отсутствующие assets и отказывает при конфликтующих или чужих. Marketplace-index сначала read-only проверяет успешный release run, assets и native distribution smoke на draft-каталоге; затем отдельный promote на trusted `main` вызывает существующий publisher и доказывает `latest`/`latest/download/marketplace.json`. Forced refs и переписывание тегов не используются.
 - снимки метаданных хоста перенесены в отслеживаемый `test/fixtures/host-snapshots/` байт-в-байт: `sha256` в `supported-hosts.json` не изменились, покрытие/drift/кандидатный pipeline читают и пишут только этот каталог через `scripts/maintenance/paths.ts`. `baseline/` остаётся локальным каталогом ручного экспорта и игнорируется Git вместе с `.hiro/`, `.triage/`, `.orca/` и временными файлами; `.gitignore` не закрывает `src/`, `test/`, `scripts/`, `docs/`, `.github/` и конфиги.
 - статическая регрессия `test/host-snapshots.test.ts` сверяет набор снимков с манифестом, пересчитывает `sha256` каждого файла и требует, чтобы allowlist кандидата ссылался ровно на канонический каталог.
 
 
 ## [0.5.0](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/tag/v0.5.0) — 2026-10-10
 
-- канал marketplace переведён на ассет выпуска: каталог `marketplace.json` лежит третьим asset GitHub Release, стабильный URL — `releases/latest/download/marketplace.json`; ветки `marketplace` и `stable` в схеме больше не участвуют, и ни один workflow не пишет ref и не открывает PR.
-- выпуск стал двухшаговым: `release.yml` по тегу создаёт **draft** release с архивом, `SHA256SUMS` и каталогом; `marketplace-index.yml` дожидается успешного exact-commit прогона `check` для commit тега, перепроверяет скачанные байты assets (digest из API и локальный пересчёт sha256), читает identity обслуженного `releases/latest` и применяет monotonic-правило, после чего продвигает draft и повторно проверяет уже опубликованный выпуск. Провал загрузки отменяет promotion, а не публикует выпуск без каталога; повторный прогон после продвижения идемпотентен.
+- Marketplace использует asset выпуска: `marketplace.json` лежит третьим asset GitHub Release по стабильному URL `releases/latest/download/marketplace.json`. Ветки `marketplace` и `stable` больше не участвуют; ни один workflow не пишет ref и не открывает PR.
+- Выпуск проходит в два шага: `release.yml` по тегу создаёт **draft** release с архивом, `SHA256SUMS` и каталогом. `marketplace-index.yml` ждёт успешного exact-commit прогона `check` для commit тега, проверяет скачанные bytes assets по digest из API и локальному sha256, читает identity обслуженного `releases/latest` и применяет monotonic-правило. Затем он продвигает draft и проверяет опубликованный выпуск. Ошибка загрузки отменяет promotion; повтор после продвижения идемпотентен.
 - `scripts/marketplace-catalog.ts` / `scripts/marketplace-index.ts`: добавлены ожидание exact-commit прогона, pre-publication проверка draft-каталога, чтение identity обслуженного канала и promotion через `PATCH /releases/{id}` с типизированным boolean; рукописный каталог так не публикуется.
-- удалён PR-контроллер upgrade-веток (`scripts/maintenance/github.ts`, `orca.ts`, `state.ts`, `automation.ts` и его тест); `scripts/maintenance.ts` — ручной pinned updater с явным `--accepted`/named `--profile` для активации, `maintenance.config.json` сведён к `schemaVersion`/`repository`/`requiredCheckPlatforms`.
-- `upstream-watch.yml` больше не создаёт ветки и PR: кандидат публикуется как run artifact и step summary для ручного применения; `.github/dependabot.yml` держит `open-pull-requests-limit: 0`, поэтому `dependabot/*` ветки не появляются.
-- уточнена лицензионная запись: из репозитория удалены неверные сторонние notice, а `LICENSE` и `scripts/check-release.ts` проверяют авторство проекта. если у проекта появятся сторонние компоненты, их обязательства оформляются отдельно.
-- README, FAQ и руководство сопровождения описывают установку по тегу `v0.5.0`, каталог как asset выпуска и переход со старого каталога через `marketplace remove` → `add` → `update` (состояние плагина сохраняется; `uninstall` для перехода не годится).
+- Удалён PR-контроллер upgrade-веток (`scripts/maintenance/github.ts`, `orca.ts`, `state.ts`, `automation.ts` и его тест). `scripts/maintenance.ts` остаётся ручным pinned updater с явным `--accepted`/named `--profile` для активации; `maintenance.config.json` сведён к `schemaVersion`/`repository`/`requiredCheckPlatforms`.
+- `upstream-watch.yml` больше не создаёт ветки и PR: кандидат публикуется как run artifact и step summary для ручного применения. `.github/dependabot.yml` содержит `open-pull-requests-limit: 0`, поэтому `dependabot/*` ветки не появляются.
+- Из репозитория удалены неверные сторонние notice; `LICENSE` и `scripts/check-release.ts` проверяют авторство проекта. Если появятся сторонние компоненты, их обязательства оформляются отдельно.
+- README, FAQ и руководство сопровождения описывают установку по тегу `v0.5.0`, каталог как asset выпуска и переход со старого каталога через `marketplace remove` → `add` → `update`. Состояние плагина сохраняется; `uninstall` для перехода не годится.
 
 - `scripts/panel-search.ts` + `scripts/distribution-session.ts` / `scripts/smoke-installed-worker.ts`: ожидание поиска настроек опирается на собственный счётчик панели (`1 match`), а не на глиф указателя или предполагаемое исходное значение — список ранжируется на каждый символ, а подтверждённый Glyph Protocol поднимает отрисованный пресет сессии (значение настройки не меняется), где указатель уже не `❯`, поэтому Enter мог изменить другую настройку и провалить native smoke; шаг читает показанное значение и проверяет сам переключатель и возврат.
 - `scripts/smoke-panel-worker.ts`: инвариант закреплён в обязательном гейте `smoke:panel` — для каждого префикса запроса и каждого отрисованного пресета ожидание срабатывает только при ровно одном совпадении, затем булева настройка реально переключается и возвращается, а enum-набор глифов переключается на точный следующий вариант при каждом исходном значении (`unicode`/`nerd`/`ascii`) и возвращается к исходному.
@@ -382,7 +388,7 @@ OMP 18.8.7 → 18.12.6.
 - перенос `stable` теперь допускает только обычное продвижение при существующем указателе-предке.
 - извлечение исходных метаданных для не-нативных платформ больше не загружает чужой нативный аддон: реестр инициализируется под реальной платформой запуска, а ветка запрошенной платформы берётся из исходников.
 
-релиз v0.3.0 опубликован: тег `v0.3.0` → коммит `2b2bcd1e25b59128b4f5198c4dab46eadd1b3a4f`; архив `omp-settings-ru-0.3.0.tgz` (96371 bytes, sha256 `a6b025dd234ee7abb953188c26b7b7e9827e83d607286c0fab980bfc07bc6588`) и `SHA256SUMS`; ветка `stable` указывает на тот же коммит. exact-SHA CI `check` прогон 37929676487 завершился успешно по всем девяти парам версия/платформа.
+Релиз v0.3.0 опубликован: тег `v0.3.0` → коммит `2b2bcd1e25b59128b4f5198c4dab46eadd1b3a4f`; архив `omp-settings-ru-0.3.0.tgz` (96371 bytes, sha256 `a6b025dd234ee7abb953188c26b7b7e9827e83d607286c0fab980bfc07bc6588`) и `SHA256SUMS`; ветка `stable` указывает на тот же коммит. Exact-SHA CI `check` прогон 37929676487 завершился успешно по всем девяти парам версия/платформа.
 
 ## [0.2.0](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/tag/v0.2.0) — 2026-10-07
 
@@ -399,17 +405,17 @@ OMP 18.8.7 → 18.12.6.
 
 ### фактически проверено
 
-`bun run check` завершился с exit 0: typecheck, 45 доменных тестов, покрытие 404/404, drift 0, smoke расширения (404 настройки, 5445 мутаций, failureCount 0), smoke штатной панели с печатью реальной версии хоста 18.8.0 и release:check (22 файла, без срабатываний). baseline 18.8.0 подготовлены для Windows, Linux и macOS; метаданные настроек Linux (`.settings`) эквивалентны Windows, darwin добавляет вариант `apple` у `spelling.autocomplete`. фикстуры и текст отказа обновлены на 18.8.0.
+`bun run check` завершился с exit 0: typecheck, 45 доменных тестов, покрытие 404/404, drift 0, smoke расширения (404 настройки, 5445 мутаций, failureCount 0), smoke штатной панели с печатью реальной версии хоста 18.8.0 и release:check (22 файла, без срабатываний). Baseline 18.8.0 подготовлены для Windows, Linux и macOS; метаданные настроек Linux (`.settings`) эквивалентны Windows, darwin добавляет вариант `apple` у `spelling.autocomplete`. Фикстуры и текст отказа обновлены на 18.8.0.
 
-не проверено: ручной запуск установленной панели на 18.8.0 (интерактивный TUI) и прогон macOS.
+Не проверены ручной запуск установленной панели на 18.8.0 (интерактивный TUI) и прогон macOS.
 
-релиз v0.2.0 опубликован: архив `omp-settings-ru-0.2.0.tgz` (89134 bytes) и `SHA256SUMS`; ветка `stable` указывает на коммит тега `98986767a2caea9eb9b1725a0b3f4f2137caaae1`.
+Релиз v0.2.0 опубликован: архив `omp-settings-ru-0.2.0.tgz` (89134 bytes) и `SHA256SUMS`; ветка `stable` указывает на коммит тега `98986767a2caea9eb9b1725a0b3f4f2137caaae1`.
 
 ## [0.1.0](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/tag/v0.1.0) — 2026-10-06
 
 ### исторически проверено в 0.1.0
 
-проверки ниже относятся к выпуску 0.1.0 и сохранены как исторический отчёт.
+Проверки ниже относятся к выпуску 0.1.0 и сохранены как исторический отчёт.
 
 - отдельное расширение русского перевода штатного `/settings` OMP 18.6.1: 398 настроек, описания, предупреждения и статические варианты.
 - `/settings-language ru|en` и выбор без аргументов; язык не сохраняется в конфиг. основной сессии принадлежит перевод; дочерний shutdown его не снимает.

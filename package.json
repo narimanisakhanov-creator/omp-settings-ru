@@ -1,7 +1,7 @@
 {
   "name": "omp-settings-ru",
-  "version": "0.43.0",
-  "description": "Русский перевод панели /settings в Oh My Pi — расширение OMP для marketplace-установки",
+  "version": "0.43.1",
+  "description": "Русский перевод панели /settings в Oh My Pi. Установка через Marketplace.",
   "type": "module",
   "license": "MIT",
   "private": true,
