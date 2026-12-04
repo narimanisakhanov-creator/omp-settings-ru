@@ -1,3 +1,12 @@
+## 0.45.0
+
+OMP 19.4.1 → 19.4.2.
+
+- Новые настройки на русском: 4 — Сохранять исходный размер изображений (`images.noAutoResize`), Подтверждение выхода (`input.confirmExit`), Тайм-аут ожидания судьи в режиме Escalate (`prewalk.escalateTimeoutMs`), Веб-поиск OpenAI в реальном времени (`providers.openaiExternalWebAccess`).
+- Обновлены переводы изменившихся настроек: 2 — Напоминание о вызове инструмента \(защита от циклов\) (`model.loopGuard.toolCallReminder`), Скрывать секреты (`secrets.enabled`).
+- Больше не доступны в OMP 19.4.2: 1 настройка; исторические переводы сохранены.
+- Покрытие: 19.4.0 502/502, 19.4.1 504/504, 19.4.2 507/507. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.45.0/upgrade-report.md).
+
 ## 0.44.0
 
 OMP 19.4.0 → 19.4.1.
