@@ -31,6 +31,8 @@ jobs:
       base: ${{ steps.discover.outputs.base }}
       reason: ${{ steps.discover.outputs.reason }}
       retryable: ${{ steps.discover.outputs.retryable }}
+      ordinary_failures: ${{ steps.discover.outputs.ordinary_failures }}
+      admission_attempt: ${{ steps.discover.outputs.admission_attempt }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -119,6 +121,10 @@ jobs:
           MAINTENANCE_MODEL: ${{ vars.MAINTENANCE_MODEL }}
           MAINTENANCE_BASE_SHA: ${{ needs.discover.outputs.base }}
         run: bun scripts/maintenance-actions.ts translate --bundle "$RUNNER_TEMP/prepared"
+      # Kept in sync with translationAccessDenial in scripts/maintenance/actions-github.ts.
+      - name: Record translate model-http-403 ${{ needs.discover.outputs.version }} attempt=${{ github.run_attempt }} retry_blocked=${{ inputs.retry_blocked && needs.discover.outputs.admission_attempt == github.run_attempt || false }}${{ needs.discover.outputs.admission_attempt == github.run_attempt && format(' ordinary_failures={0}', needs.discover.outputs.ordinary_failures) || '' }}
+        if: failure() && steps.translate.conclusion == 'failure' && steps.translate.outputs.reason == 'model-http-403' && steps.translate.outputs.retryable == 'true' && needs.discover.outputs.version != ''
+        run: 'true'
       - id: upload
         uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
         with:
