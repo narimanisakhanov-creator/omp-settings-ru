@@ -1,3 +1,10 @@
+## 0.46.0
+
+OMP 19.4.2 → 19.4.3.
+
+- Новые настройки на русском: 11 — Подтверждение очистки / Подтверждение очистки ввода (`input.confirmClear`), Подтверждение остановки хода (`input.confirmInterrupt`), Предотвращение сна во время звонка (`live.sleepPrevention`), Исполняемые файлы LSP из каталогов проекта (`lsp.localBinaries`); ещё 7.
+- Покрытие: 19.4.1 504/504, 19.4.2 507/507, 19.4.3 518/518. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.46.0/upgrade-report.md).
+
 ## 0.45.0
 
 OMP 19.4.1 → 19.4.2.
