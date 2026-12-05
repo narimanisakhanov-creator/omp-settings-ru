@@ -6,7 +6,7 @@ import { HostedGitHub } from "../scripts/maintenance/actions-github";
 import { validatePolicy } from "../scripts/maintenance/policy";
 import rawPolicy from "../maintenance.config.json";
 import { discover } from "../scripts/maintenance-actions";
-import { canStartPreparation } from "../scripts/maintenance/outcome";
+import { canStartPreparation, preparationDebt } from "../scripts/maintenance/outcome";
 
 // Real gh bridge and unzip subprocesses are deliberately exercised on Windows too.
 setDefaultTimeout(30_000);
@@ -28,21 +28,34 @@ function outcomeZip(value: unknown): Uint8Array {
   const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(central.length + name.length, 12); end.writeUInt32LE(local.length + name.length + bytes.length, 16);
   return Buffer.concat([local, name, bytes, central, name, end]);
 }
+const markerName = (attempt: number, reset = false) => `Record translate model-http-403 ${candidateVersion} attempt=${attempt} retry_blocked=${reset}`;
 interface Cycle { readonly id: number; readonly attempt?: number; readonly activeAttempt?: number; readonly expired?: boolean; readonly missing?: boolean; readonly selected?: boolean; readonly reason?: string; readonly retryable?: boolean; readonly foreign?: boolean; readonly extraArtifacts?: number; readonly value?: unknown; readonly path?: string; readonly artifactRunId?: number; readonly artifactAttempt?: number; readonly retryBlocked?: true; readonly httpStatus?: number; readonly selectionUploadFailed?: boolean }
-async function transport(cycles: readonly Cycle[], base = baseSha) {
+type MarkerCycle = Cycle & { event?: string; marker?: { name?: string; reset?: boolean; step?: Record<string, unknown>; job?: Record<string, unknown>; duplicate?: boolean }; runConclusion?: string; expiredAt?: string; attemptValues?: readonly unknown[]; attemptStarts?: readonly string[] };
+async function transport(cycles: readonly MarkerCycle[], base = baseSha, totalCount = cycles.length) {
   const root = await mkdtemp(join(tmpdir(), "outcome-http-")); cleanup.push(() => rm(root, { recursive: true, force: true }));
   const requests: string[] = [];
-  const run = (cycle: Cycle, attempt = cycle.attempt ?? 1) => ({ id: cycle.id, run_attempt: attempt, status: attempt === cycle.activeAttempt ? "in_progress" : "completed", conclusion: attempt === cycle.activeAttempt ? null : "failure", path: cycle.path ?? ".github/workflows/upstream-watch.yml", event: "workflow_dispatch", head_branch: "main", head_sha: base, repository: { id: 7, full_name: cycle.foreign ? "foreign/repository" : repository } });
+  const run = (cycle: MarkerCycle, attempt = cycle.attempt ?? 1) => ({ id: cycle.id, run_attempt: attempt, run_started_at: cycle.attemptStarts?.[attempt - 1], status: attempt === cycle.activeAttempt ? "in_progress" : "completed", conclusion: attempt === cycle.activeAttempt ? null : cycle.runConclusion ?? "failure", path: cycle.path ?? ".github/workflows/upstream-watch.yml", event: cycle.event ?? "workflow_dispatch", head_branch: "main", head_sha: base, repository: { id: 7, full_name: cycle.foreign ? "foreign/repository" : repository } });
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     const url = new URL(request.url); const path = url.pathname; requests.push(path + url.search);
     if (request.headers.get("authorization") !== "Bearer fixture-token") return new Response(null, { status: 401 });
     if (path.endsWith("/pulls")) return Response.json([]);
-    if (path.endsWith("/actions/workflows/upstream-watch.yml/runs")) return Response.json({ workflow_runs: cycles.map(cycle => run(cycle)) });
+    if (path.endsWith("/actions/workflows/upstream-watch.yml/runs")) {
+      const page = Number(url.searchParams.get("page"));
+      return Response.json({ total_count: totalCount, workflow_runs: [...cycles].sort((a, b) => b.id - a.id).slice((page - 1) * 100, page * 100).map(cycle => run(cycle)) });
+    }
+    if (path === `/repos/can1357/oh-my-pi/releases/tags/v${candidateVersion}`) return Response.json({ tag_name: `v${candidateVersion}`, draft: false, prerelease: false, assets: ["omp-windows-x64.exe", "omp-darwin-x64", "omp-linux-x64"].map((name, index) => ({ id: index + 1, name, size: 1, digest: "sha256:" + "a".repeat(64), browser_download_url: `https://github.com/can1357/oh-my-pi/releases/download/v${candidateVersion}/${name}` })) });
     const attempt = path.match(/\/actions\/runs\/(\d+)\/attempts\/(\d+)$/);
     if (attempt) { const cycle = cycles.find(item => item.id === Number(attempt[1])); return cycle ? Response.json(run(cycle, Number(attempt[2]))) : new Response(null, { status: 404 }); }
-    if (/\/actions\/runs\/\d+\/attempts\/\d+\/jobs$/.test(path)) {
-      const cycle = cycles.find(item => path.includes(`/runs/${item.id}/`));
-      return Response.json({ jobs: [{ name: "prepare", conclusion: "skipped" }, { name: "discover", steps: cycle?.selectionUploadFailed ? [{ name: `Record selected candidate ${candidateVersion}`, conclusion: "failure" }] : [] }] });
+    const jobs = path.match(/\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs$/);
+    if (jobs) {
+      const cycle = cycles.find(item => item.id === Number(jobs[1]));
+      const attempt = Number(jobs[2]); const marker = cycle?.marker;
+      const step = { name: marker?.name ?? markerName(attempt, marker?.reset), status: "completed", conclusion: "success", ...marker?.step };
+      return Response.json({ jobs: [
+        { name: "prepare", conclusion: marker ? "success" : "skipped" },
+        { name: "discover", steps: cycle?.selectionUploadFailed ? [{ name: `Record selected candidate ${candidateVersion}`, conclusion: "failure" }] : [] },
+        ...(marker ? [{ name: "translate", run_id: cycle.id, run_attempt: attempt, head_sha: base, status: "completed", conclusion: "failure", steps: marker.duplicate ? [step, step] : [step], ...marker.job }] : []),
+      ] });
     }
     const artifacts = path.match(/\/actions\/runs\/(\d+)\/artifacts$/);
     if (artifacts) {
@@ -50,16 +63,17 @@ async function transport(cycles: readonly Cycle[], base = baseSha) {
       const values: unknown[] = Array.from({ length: cycle.extraArtifacts ?? 0 }, (_, index) => ({ id: 1000 + index, name: `prepared-unrelated-${index}`, expired: false }));
       for (let attempt = 1; attempt <= (cycle.attempt ?? 1); attempt++) {
         if (cycle.selected !== false) values.push({ id: cycle.id * 100 + attempt, name: `maintenance-selection-${candidateVersion}-${cycle.id}-${attempt}` });
-        if (!cycle.missing) values.push({ id: cycle.id * 10 + attempt, name: `maintenance-outcome-${cycle.id}-${cycle.artifactAttempt ?? attempt}`, expired: cycle.expired ?? false, expires_at: "2099-01-01T00:00:00Z", size_in_bytes: 1000, workflow_run: { id: cycle.artifactRunId ?? cycle.id, head_sha: base, head_branch: "main", repository_id: 7, head_repository_id: 7 } });
+        if (!cycle.missing) values.push({ id: cycle.id * 10 + attempt, name: `maintenance-outcome-${cycle.id}-${cycle.artifactAttempt ?? attempt}`, expired: cycle.expired ?? false, expires_at: cycle.expiredAt ?? "2099-01-01T00:00:00Z", size_in_bytes: 1000, workflow_run: { id: cycle.artifactRunId ?? cycle.id, head_sha: base, head_branch: "main", repository_id: 7, head_repository_id: 7 } });
       }
       const page = Number(url.searchParams.get("page")); return Response.json({ artifacts: values.slice((page - 1) * 100, page * 100) });
     }
     const zip = path.match(/\/actions\/artifacts\/(\d+)\/zip$/);
     if (zip) {
-      const cycle = cycles.find(item => Math.floor(Number(zip[1]) / 10) === item.id);
+      const artifactId = Number(zip[1]);
+      const cycle = cycles.find(item => Math.floor(artifactId / 10) === item.id);
       if (!cycle) return new Response(null, { status: 404 });
       if (cycle.httpStatus) return new Response(null, { status: cycle.httpStatus });
-      return new Response(Buffer.from(outcomeZip(cycle.value ?? { schemaVersion: 1, baseSha: base, candidateVersion, stage: "discover", outcome: "blocked", reason: cycle.reason ?? "companion-package-unavailable", retryable: cycle.retryable ?? true, ...(cycle.retryBlocked ? { retryBlocked: true } : {}) })));
+      return new Response(Buffer.from(outcomeZip(cycle.attemptValues?.[artifactId % 10 - 1] ?? cycle.value ?? { schemaVersion: 1, baseSha: base, candidateVersion, stage: "discover", outcome: "blocked", reason: cycle.reason ?? "companion-package-unavailable", retryable: cycle.retryable ?? true, ...(cycle.retryBlocked ? { retryBlocked: true } : {}) })));
     }
     return new Response(null, { status: 404 });
   } }); cleanup.push(() => server.stop(true));
@@ -81,6 +95,141 @@ test("real HTTP artifact transport enforces persisted preparation budget and ski
 for (const kind of ["missing", "expired", "foreign", "wrong-content"] as const) test(`real transport fails closed for ${kind} outcome`, async () => {
   const fixture = await transport([{ id: 103, ...(kind === "missing" ? { missing: true } : kind === "expired" ? { expired: true } : kind === "foreign" ? { foreign: true } : { value: { schemaVersion: 1, baseSha, candidateVersion: "18.13.5", stage: "discover", outcome: "blocked", reason: "registry-timeout", retryable: true } }) }]);
   await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow(kind === "missing" || kind === "expired" ? "maintenance-outcome-unavailable" : "maintenance-outcome-origin-invalid");
+});
+
+test("a fresh 403 outcome and legacy nonretryable 403 do not stop preparation", async () => {
+  const denial = { schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: "model-http-403" };
+  const fixture = await transport([{ id: 120, value: { ...denial, retryable: false } }, { id: 121, attempt: 2, value: { ...denial, retryable: true } }]);
+  const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
+  expect(history.map(outcome => outcome.retryable)).toEqual([false, true, true]);
+  expect(canStartPreparation(history, baseSha, candidateVersion, false)).toBe(true);
+});
+
+test("exact same-attempt markers recover missing and expired outcomes, with or without selection artifacts", async () => {
+  const fixture = await transport([
+    { id: 122, missing: true, selected: false, event: "schedule", marker: {} },
+    { id: 123, expired: true, marker: {} },
+    { id: 124, attempt: 2, expiredAt: "2020-01-01T00:00:00Z", selected: false, marker: {} },
+  ]);
+  const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
+  expect(history).toEqual(Array.from({ length: 4 }, () => ({ schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: "model-http-403", retryable: true })));
+  expect(canStartPreparation(history, baseSha, candidateVersion, false)).toBe(true);
+  expect(fixture.requests.some(path => path.endsWith("/zip"))).toBe(false);
+});
+
+for (const expired of [false, true]) test(`latest ${expired ? "marker" : "artifact"} checkpoint bounds 126 denials and retains an old ordinary failure`, async () => {
+  const denial = { schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: "model-http-403", retryable: true, ordinaryFailures: 1 };
+  const cycles = Array.from({ length: 126 }, (_, index) => ({ id: 300 + index, expired, marker: { name: `${markerName(1)} ordinary_failures=1` }, value: denial }));
+  const fixture = await transport([
+    { id: 299 }, ...cycles,
+    { id: 426 },
+  ]);
+  const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
+  expect(canStartPreparation(history, baseSha, candidateVersion, false)).toBe(false);
+  expect(fixture.requests.length).toBeLessThanOrEqual(8);
+  expect(fixture.requests.filter(path => path.includes("/actions/workflows/")).length).toBe(2);
+});
+
+for (const [retryable, reset, ordinaryFailures, expectedDebt] of [[false, false, 0, null], [true, false, 0, 1], [true, false, 1, null], [false, true, 0, 0], [true, true, 1, 0]] as const) test(`late partial rerun ${retryable ? "ordinary" : "nonretryable"} debt ${reset ? "is cleared by a newer manual reset" : "survives a newer 403 checkpoint"} (snapshot debt ${ordinaryFailures})`, async () => {
+  const outcome = { schemaVersion: 1, baseSha, candidateVersion, outcome: "blocked" };
+  const denial = { ...outcome, stage: "translate", reason: "model-http-403", retryable: true };
+  const fixture = await transport([
+    ...(ordinaryFailures === 1 ? [{ id: 199 }] : []),
+    { id: 200, attempt: 2, attemptStarts: ["2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z"], attemptValues: [denial, { ...outcome, stage: "translate", reason: retryable ? "model-timeout" : "artifact-origin-invalid", retryable }] },
+    { id: 201, attemptStarts: ["2026-01-02T00:00:00Z"], marker: { name: `${markerName(1)} ordinary_failures=${ordinaryFailures}` }, expired: retryable, value: { ...denial, ordinaryFailures } },
+    ...(reset ? [{ id: 202, attemptStarts: ["2026-01-04T00:00:00Z"], missing: true, marker: { reset: true } }] : []),
+  ]);
+  const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
+  expect(preparationDebt(history, baseSha, candidateVersion, false)).toBe(expectedDebt);
+  expect(fixture.requests.some(path => path.endsWith("/actions/artifacts/2002/zip"))).toBe(!reset);
+});
+
+test("a partial attempt started after a manual reset counts against the reset budget", async () => {
+  const outcome = { schemaVersion: 1, baseSha, candidateVersion, outcome: "blocked" };
+  const fixture = await transport([
+    { id: 200, attempt: 2, attemptStarts: ["2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z"], attemptValues: [
+      { ...outcome, stage: "translate", reason: "model-http-403", retryable: true },
+      { ...outcome, stage: "verify", reason: "candidate-content-invalid", retryable: false },
+    ] },
+    { id: 201, attemptStarts: ["2026-01-02T00:00:00Z"], missing: true, marker: { reset: true } },
+  ]);
+  const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
+  expect(preparationDebt(history, baseSha, candidateVersion, false)).toBe(null);
+  expect(fixture.requests.some(path => path.includes("/runs/200/attempts/2"))).toBe(true);
+});
+
+test("a checkpoint cannot hide history behind GitHub's filtered run cap", async () => {
+  const fixture = await transport([{ id: 428, missing: true, marker: { name: `${markerName(1)} ordinary_failures=0` } }], baseSha, 1001);
+  await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow("maintenance-outcome-unavailable");
+});
+
+test("a visible reset cannot hide later attempts when the run list is truncated", async () => {
+  const fixture = await transport([
+    { id: 428, missing: true },
+    { id: 429, missing: true, marker: { reset: true } },
+    { id: 430, missing: true, marker: { name: `${markerName(1)} ordinary_failures=1` } },
+  ], baseSha, 1001);
+  await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow("maintenance-outcome-unavailable");
+  expect(fixture.requests.some(path => path.includes("/runs/428/"))).toBe(false);
+});
+
+test("truncated filtered runs are not a clean budget without a trusted checkpoint", async () => {
+  const fixture = await transport([{ id: 427, missing: true, marker: {} }], baseSha, 1001);
+  await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow("maintenance-outcome-unavailable");
+});
+
+for (const patch of [
+  { marker: { name: markerName(2) } },
+  { marker: { name: markerName(1).replace(candidateVersion, "18.13.5") } },
+  { marker: { name: `${markerName(1)} extra` } },
+  { marker: { name: `${markerName(1)} ordinary_failures=0\n` } },
+  { marker: { name: `${markerName(1)} ordinary_failures=2` } },
+  { marker: { name: `${markerName(1).replace(candidateVersion, "18.13.5")} ordinary_failures=0` } },
+  { marker: { name: `${markerName(1, true)} ordinary_failures=1` } },
+  { marker: { step: { status: "in_progress" } } },
+  { marker: { step: { conclusion: "skipped" } } },
+  { marker: { job: { name: "verify" } } },
+  { marker: { job: { run_id: 999 } } },
+  { marker: { job: { run_attempt: 2 } } },
+  { marker: { job: { head_sha: "b".repeat(40) } } },
+  { marker: { job: { status: "in_progress" } } },
+  { marker: { job: { conclusion: "success" } } },
+  { marker: { duplicate: true } },
+  { event: "schedule", marker: { reset: true } },
+  { runConclusion: "cancelled", marker: {} },
+  { foreign: true, marker: {} },
+] satisfies Partial<MarkerCycle>[]) test(`does not recover from mismatched marker evidence ${JSON.stringify(patch)}`, async () => {
+  const fixture = await transport([{ id: 125, missing: true, ...patch }]);
+  await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow();
+});
+
+for (const reset of [false, true]) test(`missing outcome preserves the exact manual reset bit ${reset}`, async () => {
+  const fixture = await transport([{ id: 126, missing: true }, { id: 127, missing: true, marker: { reset } }]);
+  if (reset) {
+    const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({ reason: "model-http-403", retryBlocked: true });
+    expect(canStartPreparation(history, baseSha, candidateVersion, false)).toBe(true);
+    expect(fixture.requests.some(path => path.includes("/runs/126/"))).toBe(false);
+  } else {
+    await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow("maintenance-outcome-unavailable");
+  }
+});
+
+for (const patch of [
+  { expired: true, artifactRunId: 999 },
+  { expiredAt: "invalid" },
+  { value: { schemaVersion: 1, baseSha, candidateVersion, stage: "verify", outcome: "blocked", reason: "model-http-403", retryable: true } },
+  { httpStatus: 403 },
+] satisfies Partial<MarkerCycle>[]) test(`marker cannot override malformed or refused artifact ${JSON.stringify(patch)}`, async () => {
+  const fixture = await transport([{ id: 128, marker: {}, ...patch }]);
+  await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow();
+});
+
+test("an available ordinary failure counts despite a 403 marker", async () => {
+  const fixture = await transport([{ id: 129, reason: "candidate-content-invalid", retryable: false, marker: {} }]);
+  expect(canStartPreparation(await fixture.github.readOutcomes(baseSha, candidateVersion), baseSha, candidateVersion, false)).toBe(false);
+  expect(fixture.requests.some(path => path.includes("/jobs"))).toBe(false);
 });
 
 test("same-run repeated attempts remain distinct durable failed cycles", async () => {
@@ -116,7 +265,7 @@ test("failure before selection does not invent a candidate or poison a later cyc
   expect(fixture.requests.some(path => path.endsWith("/zip"))).toBe(false);
 });
 
-test("discovery consumes real durable outcomes before companion requests or preparation", async () => {
+for (const recovered of [false, true]) test(recovered ? "discovery progresses after repeated 403s and stops selecting once accepted" : "discovery consumes durable budget before companion requests or preparation", async () => {
   const root = await mkdtemp(join(tmpdir(), "outcome-discover-")); cleanup.push(() => rm(root, { recursive: true, force: true }));
   const git = (...args: string[]) => {
     const child = Bun.spawnSync(["git", ...args], { cwd: root, env: { ...process.env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.test", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.test" }, stdout: "pipe", stderr: "pipe" });
@@ -126,14 +275,15 @@ test("discovery consumes real durable outcomes before companion requests or prep
   await writeFile(join(root, "package.json"), JSON.stringify({ devDependencies: { "@oh-my-pi/pi-coding-agent": "18.13.3" } }));
   // The real accepted manifest path is retained inside this isolated Git repository.
   await mkdir(join(root, "test/fixtures/host-snapshots"), { recursive: true });
-  await writeFile(join(root, "test/fixtures/host-snapshots/supported-hosts.json"), JSON.stringify({ schemaVersion: 1, historical: [], versions: ["18.13.1", "18.13.2", "18.13.3"].map(version => ({ version, package: `omp-host-${version.replaceAll(".", "")}`, platforms: ["win32", "darwin", "linux"], baselines: { win32: "a".repeat(64), darwin: "b".repeat(64), linux: "c".repeat(64) } })) }));
+  const support = async (versions: string[]) => writeFile(join(root, "test/fixtures/host-snapshots/supported-hosts.json"), JSON.stringify({ schemaVersion: 1, historical: [], versions: versions.map(version => ({ version, package: `omp-host-${version.replaceAll(".", "")}`, platforms: ["win32", "darwin", "linux"], baselines: { win32: "a".repeat(64), darwin: "b".repeat(64), linux: "c".repeat(64) } })) }));
+  await support(["18.13.1", "18.13.2", "18.13.3"]);
   git("init", "-b", "main"); git("add", "."); git("commit", "-m", "accepted"); const base = git("rev-parse", "HEAD");
-  const fixture = await transport([{ id: 106, retryable: false, reason: "candidate-content-invalid" }], base);
+  const fixture = await transport(recovered ? [{ id: 105 }, { id: 106, missing: true, selected: false, marker: { name: `${markerName(1)} ordinary_failures=1` } }] : [{ id: 106, retryable: false, reason: "candidate-content-invalid" }], base);
   const actualFetch = globalThis.fetch;
   let companionRequests = 0;
   spyOn(globalThis, "fetch").mockImplementation(((url: string | URL | Request, init?: RequestInit) => {
     if (String(url) === "https://registry.npmjs.org/@oh-my-pi%2Fpi-coding-agent") return Promise.resolve(Response.json({ "dist-tags": { latest: candidateVersion }, versions: Object.fromEntries(["18.13.2", "18.13.3", candidateVersion].map(version => [version, { version }])) }));
-    if (String(url).startsWith("https://registry.npmjs.org/")) { companionRequests++; return Promise.resolve(new Response(null, { status: 404 })); }
+    if (String(url).startsWith("https://registry.npmjs.org/")) { companionRequests++; return Promise.resolve(recovered ? Response.json({ version: candidateVersion, dist: { integrity: "fixture-integrity" } }) : new Response(null, { status: 404 })); }
     return actualFetch(url, init);
   }) as typeof fetch);
   const paused = process.env.MAINTENANCE_PAUSED; const retry = process.env.RETRY_BLOCKED;
@@ -142,6 +292,21 @@ test("discovery consumes real durable outcomes before companion requests or prep
   const outputPath = join(root, "outputs.txt");
   process.env.GITHUB_OUTPUT = outputPath; delete process.env.GITHUB_STEP_SUMMARY;
   try {
+    if (recovered) {
+      const policy = validatePolicy(rawPolicy);
+      expect(await discover(root, base, policy, fixture.github)).toEqual({ mode: "prepare", candidateVersion, baseSha: base, ordinaryFailures: 1 });
+      expect(fixture.requests.some(path => path.includes("/runs/105/"))).toBe(false);
+      expect(companionRequests).toBe(4);
+      await writeFile(join(root, "package.json"), JSON.stringify({ devDependencies: { "@oh-my-pi/pi-coding-agent": candidateVersion } }));
+      await support(["18.13.2", "18.13.3", candidateVersion]);
+      git("add", "package.json", "test"); git("commit", "-m", "accept recovered version");
+      const accepted = git("rev-parse", "HEAD");
+      const calls = fixture.requests.length;
+      expect(await discover(root, accepted, policy, fixture.github)).toEqual({ mode: "no-work", candidateVersion, baseSha: accepted });
+      expect(fixture.requests.slice(calls)).not.toContainEqual(expect.stringContaining("/actions/workflows/"));
+      expect(companionRequests).toBe(4);
+      return;
+    }
     await expect(discover(root, base, validatePolicy(rawPolicy), fixture.github)).rejects.toThrow("maintenance-outcome-blocked");
     expect(companionRequests).toBe(0);
     process.env.GITHUB_EVENT_NAME = "workflow_dispatch"; process.env.RETRY_BLOCKED = "true";
@@ -171,12 +336,28 @@ test("actual secret-free writer consumes CLI outputs and preserves cancellation 
   }
 });
 
+test("the outcome writer persists same-attempt discovery debt and does not reuse earlier admission on reruns", async () => {
+  const root = await mkdtemp(join(tmpdir(), "outcome-checkpoint-")); cleanup.push(() => rm(root, { recursive: true, force: true }));
+  for (const [attempt, reset, debt] of [["1", "false", "1"], ["2", "false", "1"], ["1", "true", "0"], ["2", "true", "0"]] as const) {
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../scripts/maintenance/outcome.ts")], { cwd: root, env: { PATH: process.env.PATH, GITHUB_RUN_ATTEMPT: attempt, GITHUB_EVENT_NAME: "workflow_dispatch", RETRY_BLOCKED: reset, OUTCOME_NEEDS: JSON.stringify({ discover: { result: "success", outputs: { base: baseSha, version: candidateVersion, mode: "prepare", ordinary_failures: debt, admission_attempt: "1" } }, translate: { result: "failure", outputs: { reason: "model-http-403", retryable: "true" } } }) }, stdout: "pipe", stderr: "pipe" });
+    const stderr = await new Response(child.stderr).text();
+    expect(await child.exited, stderr).toBe(0);
+    const outcome = await Bun.file(join(root, "maintenance-outcome.json")).json();
+    expect(outcome.reason).toBe("model-http-403");
+    expect(outcome.ordinaryFailures).toBe(attempt === "1" ? Number(debt) : undefined);
+    expect(outcome.retryBlocked).toBe(attempt === "1" && reset === "true" ? true : undefined);
+  }
+});
+
 test("actual outcome writer keeps discovery prerequisites retryable but rejects verification denials", async () => {
   const root = await mkdtemp(join(tmpdir(), "outcome-stage-")); cleanup.push(() => rm(root, { recursive: true, force: true }));
   const writer = join(import.meta.dir, "../scripts/maintenance/outcome.ts");
   for (const [stage, reason, retryable] of [
     ["discover", "native-asset-unavailable", true],
     ["discover", "companion-package-unavailable", true],
+    ["translate", "model-http-403", true],
+    ["translate", "model-http-401", false],
+    ["verify", "model-http-403", false],
     ["verify", "native-asset-unavailable", false],
     ["verify", "companion-package-unavailable", false],
     ["verify", "github-http-401", false],

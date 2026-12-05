@@ -15,7 +15,7 @@ import { requestModelJSON, ModelRequestError } from "./maintenance/model";
 import { selectFixedHostAsset } from "./ci/prepare-host";
 import { SUPPORTED_HOSTS, validateSupportedHostsManifest } from "./maintenance/paths";
 import { pendingWindowVersions, selectUpstreamWindow } from "./maintenance/upstream-window";
-import { canStartPreparation, classifyOutcomeReason, sanitizeOutcomeReason, type MaintenanceOutcome, type OutcomeStage } from "./maintenance/outcome";
+import { preparationDebt, classifyOutcomeReason, sanitizeOutcomeReason, type MaintenanceOutcome, type OutcomeStage } from "./maintenance/outcome";
 
 const REGISTRY_LIMIT = 32 * 1024 * 1024;
 const REGISTRY_TIMEOUT_MS = 30_000;
@@ -49,7 +49,7 @@ async function fetchJSONBounded(url: string): Promise<unknown> {
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
   return parseStrictJSON(new TextDecoder().decode(bytes));
 }
-export interface Discovery { readonly mode: "no-work" | "prepare" | "resume" | "blocked"; readonly candidateVersion?: string; readonly baseSha: string; readonly reason?: string }
+export interface Discovery { readonly mode: "no-work" | "prepare" | "resume" | "blocked"; readonly candidateVersion?: string; readonly baseSha: string; readonly reason?: string; readonly ordinaryFailures?: 0 | 1 }
 export async function discover(checkout: string, baseSha: string, policy: ControllerPolicy, github: HostedGitHub, requested?: string): Promise<Discovery> {
   const paused = process.env.MAINTENANCE_PAUSED;
   if (paused !== undefined && paused !== "" && paused !== "true" && paused !== "false") throw new Error("maintenance-pause-invalid");
@@ -137,7 +137,8 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
     outcomes = [];
     if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, "\nManual reset acknowledges unavailable previous outcome evidence.\n");
   }
-  if (!canStartPreparation(outcomes, baseSha, candidateVersion, retryBlocked)) throw new Error("maintenance-outcome-blocked");
+  const ordinaryFailures = preparationDebt(outcomes, baseSha, candidateVersion, retryBlocked);
+  if (ordinaryFailures === null) throw new Error("maintenance-outcome-blocked");
   for (const name of ["pi-coding-agent", "pi-natives", "pi-tui", "pi-utils"]) {
     let value: unknown;
     try { value = await fetchJSONBounded(`https://registry.npmjs.org/@oh-my-pi%2F${name}/${candidateVersion}`); }
@@ -153,7 +154,7 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
     if (Array.isArray(assets) && !assets.some(asset => asRecord(asset)?.name === (platform === "win32" ? "omp-windows-x64.exe" : `omp-${platform}-x64`))) throw new Error("native-asset-unavailable");
     selectFixedHostAsset(native, candidateVersion, platform, "x64");
   }
-  return { mode: "prepare", candidateVersion, baseSha };
+  return { mode: "prepare", candidateVersion, baseSha, ordinaryFailures };
 }
 function option(args: readonly string[], name: string): string | undefined {
   const index = args.indexOf(name); if (index < 0) return undefined;
@@ -163,6 +164,7 @@ async function output(discovery: Discovery): Promise<void> {
   console.log(JSON.stringify({ ...discovery, ...(discovery.reason ? { reason: sanitizeOutcomeReason(discovery.reason) } : {}) }));
   const reason = discovery.reason ? sanitizeOutcomeReason(discovery.reason) : "none";
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `mode=${discovery.mode}\n${discovery.candidateVersion ? `version=${discovery.candidateVersion}\n` : ""}base=${discovery.baseSha}\nreason=${reason}\nretryable=${classifyOutcomeReason(reason, "discover")}\n`);
+  if (process.env.GITHUB_OUTPUT && discovery.ordinaryFailures !== undefined) await appendFile(process.env.GITHUB_OUTPUT, `ordinary_failures=${discovery.ordinaryFailures}\nadmission_attempt=${process.env.GITHUB_RUN_ATTEMPT ?? ""}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `## Hosted maintenance: ${discovery.mode}\n\n${reason === "none" ? discovery.candidateVersion ?? "" : reason}\n`);
 }
 async function main(): Promise<void> {

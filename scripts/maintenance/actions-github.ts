@@ -15,6 +15,28 @@ export interface MaintenanceIdentity {
 const begin = "<!-- omp-maintenance:v1 -->";
 const end = "<!-- /omp-maintenance -->";
 const markers = /<!-- (?:omp-maintenance:v1|\/omp-maintenance) -->/gi;
+
+/** A successful, conditional step in the failed translate job survives outcome artifact expiry. */
+function translationAccessDenial(
+  run: Record<string, unknown>, jobs: readonly Record<string, unknown>[], baseSha: string, candidateVersion: string,
+): MaintenanceOutcome | undefined {
+  if (run.conclusion !== "failure") return;
+  const translations = jobs.filter(job => job.name === "translate");
+  const job = translations[0];
+  if (translations.length !== 1 || !job || job.run_id !== run.id || job.run_attempt !== run.run_attempt || job.head_sha !== baseSha || job.status !== "completed" || job.conclusion !== "failure" || !Array.isArray(job.steps)) return;
+  // Keep the exact name in sync with the conditional step in upstream-watch.yml.
+  const prefix = "Record translate model-http-403 ";
+  const markers = job.steps.map(asRecord).filter(step => typeof step?.name === "string" && step.name.startsWith(prefix));
+  const marker = markers[0];
+  if (markers.length !== 1 || marker?.status !== "completed" || marker.conclusion !== "success") return;
+  const name = `${prefix}${candidateVersion} attempt=${run.run_attempt} retry_blocked=`;
+  const match = /^(false|true)(?: ordinary_failures=([01]))?$/.exec(String(marker.name).slice(name.length));
+  if (!String(marker.name).startsWith(name) || !match) return;
+  const retryBlocked = match[1] === "true";
+  const ordinaryFailures = match[2] === "0" ? 0 : match[2] === "1" ? 1 : undefined;
+  if (retryBlocked && (run.event !== "workflow_dispatch" || ordinaryFailures === 1)) return;
+  return parseOutcome({ schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: "model-http-403", retryable: true, ...(retryBlocked ? { retryBlocked: true } : {}), ...(ordinaryFailures !== undefined ? { ordinaryFailures } : {}) });
+}
 export function maintenanceBody(identity: MaintenanceIdentity): string {
   const { schemaVersion, repository, upstreamVersion, releaseVersion, baseSha, headSha, runId, runAttempt, artifactId, manifestSha256 } = identity;
   return `Автоматически проверенная поддержка OMP ${upstreamVersion}.\n\n${begin}\n${JSON.stringify({ schemaVersion, repository, upstreamVersion, releaseVersion, baseSha, headSha, runId, runAttempt, artifactId, manifestSha256 })}\n${end}`;
@@ -100,38 +122,138 @@ export class HostedGitHub {
     const verified = jobs.filter(job => job.name === "verify" && String(job.run_id) === candidate.runId && job.head_sha === candidate.baseSha);
     if (verified.length !== 1 || verified[0]?.status !== "completed" || verified[0]?.conclusion !== "success") throw new Error("artifact-verification-job-not-successful");
   }
+  private async *outcomeRuns(path: string): AsyncGenerator<Record<string, unknown>, boolean> {
+    // GitHub caps filtered workflow runs at 1,000, even if more runs match.
+    const pageSize = 100;
+    const cap = 1000;
+    let count = 0;
+    let previousId = Infinity;
+    let expected: unknown;
+    for (let page = 1; count < cap; page++) {
+      const raw = asRecord(await this.api(`${path}&per_page=${pageSize}&page=${page}`));
+      const rows = raw?.workflow_runs;
+      const total = raw?.total_count;
+      if (!Array.isArray(rows) || rows.length > pageSize || typeof total !== "number" || !Number.isSafeInteger(total) || total < count + rows.length || (page !== 1 && expected !== total)) throw new Error("maintenance-outcome-unavailable");
+      expected = total;
+      // A changed page boundary must not skip newer evidence before a checkpoint.
+      const runs = rows.map(asRecord);
+      for (const run of runs) {
+        const id = run?.id;
+        if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1 || id >= previousId) throw new Error("maintenance-outcome-origin-invalid");
+        previousId = id;
+      }
+      for (const run of runs) yield run!;
+      count += runs.length;
+      if (count === total && count < cap) return true;
+      if (rows.length !== pageSize) break;
+    }
+    return false;
+  }
   async readOutcomes(baseSha: string, candidateVersion: string): Promise<readonly MaintenanceOutcome[]> {
     const root = `repos/${this.policy.repository}`;
-    const runs = await this.list(`${root}/actions/workflows/upstream-watch.yml/runs?branch=main&head_sha=${baseSha}`, "workflow_runs");
+    const runs = this.outcomeRuns(`${root}/actions/workflows/upstream-watch.yml/runs?branch=main&head_sha=${baseSha}`);
     const outcomes: MaintenanceOutcome[] = [];
-    const validRun = (run: Record<string, unknown>, id: string, attempt: string) => String(run.id) === id && String(run.run_attempt) === attempt && run.path === ".github/workflows/upstream-watch.yml" && run.head_branch === "main" && run.head_sha === baseSha && asRecord(run.repository)?.full_name === this.policy.repository && ["schedule", "workflow_dispatch"].includes(String(run.event));
-    const ordered = [...runs].sort((a, b) => Number(b.id) - Number(a.id));
-    for (const latest of ordered) {
-      const id = String(latest.id); const attempts = Number(latest.run_attempt);
-      if (!Number.isSafeInteger(attempts) || attempts < 1 || attempts > 1000 || !validRun(latest, id, String(attempts))) throw new Error("maintenance-outcome-origin-invalid");
+    const validRun = (run: Record<string, unknown>, id: number, attempt: number) => run.id === id && run.run_attempt === attempt && run.path === ".github/workflows/upstream-watch.yml" && run.head_branch === "main" && run.head_sha === baseSha && asRecord(run.repository)?.full_name === this.policy.repository && (run.event === "schedule" || run.event === "workflow_dispatch");
+    const attemptCount = (run: Record<string, unknown>) => {
+      const attempts = run.run_attempt;
+      if (typeof attempts !== "number" || !Number.isSafeInteger(attempts) || attempts < 1 || attempts > 1000 || !validRun(run, run.id as number, attempts)) throw new Error("maintenance-outcome-origin-invalid");
+      return attempts;
+    };
+    let olderRuns: Record<string, unknown>[] | undefined;
+    let oldestRerunId = Infinity;
+    let complete = false;
+    let reset: { id: number; started: number; index: number } | undefined;
+    const lateOutcomes: MaintenanceOutcome[] = [];
+    const loadOlderRuns = async () => {
+      if (olderRuns) return;
+      olderRuns = [];
+      for (let next = await runs.next(); ; next = await runs.next()) {
+        if (next.done) { complete = next.value; break; }
+        const older = next.value;
+        if (attemptCount(older) > 1) oldestRerunId = older.id as number;
+        olderRuns.push(older);
+      }
+    };
+    const historyRuns = async function* () {
+      for (let next = await runs.next(); ; next = await runs.next()) {
+        if (next.done) { complete = next.value; break; }
+        yield next.value;
+        // Replay metadata looked ahead by the checkpoint guard in run order.
+        if (olderRuns) { yield* olderRuns; break; }
+      }
+      if (!complete) throw new Error("maintenance-outcome-unavailable");
+    };
+    const retain = async (outcome: MaintenanceOutcome, run: Record<string, unknown>, id: number, attempt: number) => {
+      if (reset) {
+        // A reset on a late attempt cannot safely replace a boundary selected in run-ID order.
+        if (outcome.retryBlocked) throw new Error("maintenance-outcome-unavailable");
+        const { ordinaryFailures: _, ...afterReset } = outcome;
+        lateOutcomes.push(afterReset);
+        return false;
+      }
+      if (outcome.retryBlocked) {
+        await loadOlderRuns();
+        if (!complete) throw new Error("maintenance-outcome-unavailable");
+        const started = typeof run.run_started_at === "string" ? Date.parse(run.run_started_at) : NaN;
+        reset = { id, started, index: outcomes.length };
+        outcomes.push(outcome);
+        return false;
+      }
+      if (outcome.ordinaryFailures !== undefined && attempt === 1) {
+        await loadOlderRuns();
+        if (complete && oldestRerunId >= id) {
+          outcomes.push(outcome);
+          return true;
+        }
+      }
+      // The reducer must not stop at (or add debt from) a discarded snapshot.
+      const { ordinaryFailures: _, ...withoutCheckpoint } = outcome;
+      outcomes.push(withoutCheckpoint);
+      return false;
+    };
+    for await (const latest of historyRuns()) {
+      const id = latest.id as number; const attempts = attemptCount(latest);
+      if (reset && (id >= reset.id || attempts === 1)) continue;
       const artifacts = await this.list(`${root}/actions/runs/${id}/artifacts`, "artifacts");
       for (let number = attempts; number >= 1; number--) {
+        if (reset && (id >= reset.id || number === 1)) break;
         const attempt = String(number);
-        if (id === process.env.GITHUB_RUN_ID && attempt === process.env.GITHUB_RUN_ATTEMPT) continue;
+        if (String(id) === process.env.GITHUB_RUN_ID && attempt === process.env.GITHUB_RUN_ATTEMPT) continue;
         const run = asRecord(await this.api(`${root}/actions/runs/${id}/attempts/${attempt}`));
-        if (!run || !validRun(run, id, attempt)) throw new Error("maintenance-outcome-origin-invalid");
+        if (!run || !validRun(run, id, number)) throw new Error("maintenance-outcome-origin-invalid");
         if (run.status !== "completed") continue;
+        if (reset) {
+          const started = typeof run.run_started_at === "string" ? Date.parse(run.run_started_at) : NaN;
+          if (!Number.isFinite(started) || !Number.isFinite(reset.started) || started === reset.started) throw new Error("maintenance-outcome-unavailable");
+          if (started < reset.started) continue;
+        }
         const selectedName = `maintenance-selection-${candidateVersion}-${id}-${attempt}`;
         const selected = artifacts.some(artifact => artifact.name === selectedName);
-        const matches = artifacts.filter(artifact => artifact.name === outcomeArtifactName(id, attempt));
+        const matches = artifacts.filter(artifact => artifact.name === outcomeArtifactName(String(id), attempt));
         const otherSelection = artifacts.some(artifact => typeof artifact.name === "string" && artifact.name.startsWith("maintenance-selection-") && artifact.name.endsWith(`-${id}-${attempt}`) && artifact.name !== selectedName);
         if (!selected && otherSelection) continue;
-        if (!matches.length && !selected) {
+        if (matches.length > 1) throw new Error("maintenance-outcome-unavailable");
+        const artifact = matches[0];
+        let expired = false;
+        if (artifact) {
+          const origin = asRecord(artifact.workflow_run);
+          if (!/^[1-9]\d*$/.test(String(artifact.id)) || String(origin?.id) !== String(id) || origin?.head_sha !== baseSha || origin?.head_branch !== "main" || origin?.repository_id !== asRecord(run.repository)?.id || origin?.head_repository_id !== asRecord(run.repository)?.id) throw new Error("maintenance-outcome-origin-invalid");
+          const expiresAt = typeof artifact.expires_at === "string" ? Date.parse(artifact.expires_at) : NaN;
+          if (typeof artifact.expired !== "boolean" || !Number.isFinite(expiresAt) || typeof artifact.size_in_bytes !== "number" || artifact.size_in_bytes < 1 || artifact.size_in_bytes > 128 * 1024) throw new Error("maintenance-outcome-unavailable");
+          expired = artifact.expired || expiresAt <= Date.now();
+        }
+        if (!artifact || expired) {
           const jobs = await this.list(`${root}/actions/runs/${id}/attempts/${attempt}/jobs?filter=all`, "jobs");
-          // Failed discovery before selection must remain harmless, but a started prepare cannot disappear.
+          const denial = translationAccessDenial(run, jobs, baseSha, candidateVersion);
+          if (denial && !otherSelection) {
+            if (await retain(denial, run, id, number)) return outcomes.reverse();
+            continue;
+          }
+          // Failed discovery before selection must remain harmless, but started preparation cannot disappear.
           const matchingSelectionStep = jobs.some(job => Array.isArray(job.steps) && job.steps.some(step => asRecord(step)?.name === `Record selected candidate ${candidateVersion}` && asRecord(step)?.conclusion !== "skipped"));
-          if (matchingSelectionStep || jobs.some(job => job.name === "prepare" && job.conclusion !== "skipped")) throw new Error("maintenance-outcome-unavailable");
+          if (artifact || selected || matchingSelectionStep || jobs.some(job => (job.name === "prepare" || job.name === "translate") && job.conclusion !== "skipped")) throw new Error("maintenance-outcome-unavailable");
           continue;
         }
-        if (matches.length !== 1) throw new Error("maintenance-outcome-unavailable");
-        const artifact = matches[0]!; const origin = asRecord(artifact.workflow_run);
-        if (artifact.expired !== false || typeof artifact.expires_at !== "string" || Date.parse(artifact.expires_at) <= Date.now() || !Number.isFinite(Date.parse(artifact.expires_at)) || typeof artifact.size_in_bytes !== "number" || artifact.size_in_bytes < 1 || artifact.size_in_bytes > 128 * 1024) throw new Error("maintenance-outcome-unavailable");
-        if (!/^[1-9]\d*$/.test(String(artifact.id)) || String(origin?.id) !== id || origin?.head_sha !== baseSha || origin?.head_branch !== "main" || origin?.repository_id !== asRecord(run.repository)?.id || origin?.head_repository_id !== asRecord(run.repository)?.id) throw new Error("maintenance-outcome-origin-invalid");
         const directory = await mkdtemp(join(tmpdir(), "omp-outcome-"));
         try {
           const zip = join(directory, "artifact.zip");
@@ -155,13 +277,12 @@ export class HostedGitHub {
           const outcome = parseOutcome(parseStrictJSON(Buffer.concat(bytes, length).toString("utf8")));
           if (outcome.baseSha !== baseSha || (selected && outcome.candidateVersion !== candidateVersion)) throw new Error("maintenance-outcome-origin-invalid");
           if (outcome.retryBlocked && run.event !== "workflow_dispatch") throw new Error("maintenance-outcome-origin-invalid");
-          if (outcome.candidateVersion === candidateVersion) {
-            outcomes.push(outcome);
-            if (outcome.retryBlocked) return outcomes.reverse();
-          }
+          if (outcome.ordinaryFailures !== undefined && run.conclusion !== "failure") throw new Error("maintenance-outcome-origin-invalid");
+          if (outcome.candidateVersion === candidateVersion && await retain(outcome, run, id, number)) return outcomes.reverse();
         } finally { await rm(directory, { recursive: true, force: true }); }
       }
     }
+    if (reset) return [...outcomes.slice(0, reset.index), ...lateOutcomes, outcomes[reset.index]!].reverse();
     return outcomes.reverse();
   }
   async download(identity: MaintenanceIdentity): Promise<string> {

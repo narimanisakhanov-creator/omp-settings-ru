@@ -58,7 +58,7 @@ async function fixture() {
     if (path === api + "/pulls") return Response.json(pulls);
     if (path === api + "/releases") return Response.json(identity ? [{ tag_name: `v${identity.releaseVersion}`, target_commitish: base, draft: true, prerelease: false, assets: [] }] : []);
     if (path === api + "/actions/runs") return Response.json({ workflow_runs: runs });
-    if (path.endsWith("/actions/workflows/upstream-watch.yml/runs")) return Response.json({ workflow_runs: [] });
+    if (path.endsWith("/actions/workflows/upstream-watch.yml/runs")) return Response.json({ total_count: 0, workflow_runs: [] });
     if (identity && path === api + `/actions/runs/${identity.runId}/attempts/1`) return Response.json({ id: Number(identity.runId), run_attempt: 1, path: originInvalid ? ".github/workflows/other.yml" : ".github/workflows/upstream-watch.yml", event: "schedule", head_branch: "main", head_sha: identity.baseSha, repository: { full_name: policy.repository } });
     if (identity && path === api + `/actions/runs/${identity.runId}/attempts/1/jobs`) return Response.json({ jobs: [{ name: "verify", run_id: Number(identity.runId), head_sha: identity.baseSha, status: "completed", conclusion: "success" }] });
     if (identity && path === api + "/actions/artifacts/42") return Response.json({ id: 42, expired: false, name: `maintenance-${identity.upstreamVersion}-${identity.runId}-1`, workflow_run: { id: Number(identity.runId), head_sha: identity.baseSha } });
