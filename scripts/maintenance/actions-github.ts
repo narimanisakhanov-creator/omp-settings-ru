@@ -162,22 +162,17 @@ export class HostedGitHub {
     let olderRuns: Record<string, unknown>[] | undefined;
     let oldestRerunId = Infinity;
     let complete = false;
-    const canUseCheckpoint = async (id: number, attempt: number) => {
-      // A rerun can start after runs with newer IDs. Do not use its snapshot as
-      // a cutoff, or let any older ID with a rerun disappear behind a cutoff.
-      if (attempt !== 1) return false;
-      if (!olderRuns) {
-        olderRuns = [];
-        // Prove the snapshot with a cheap metadata scan. On truncation, replay
-        // what was visible so an explicit reset can still bound the history.
-        for (let next = await runs.next(); ; next = await runs.next()) {
-          if (next.done) { complete = next.value; break; }
-          const older = next.value;
-          if (attemptCount(older) > 1) oldestRerunId = older.id as number;
-          olderRuns.push(older);
-        }
+    let reset: { id: number; started: number; index: number } | undefined;
+    const lateOutcomes: MaintenanceOutcome[] = [];
+    const loadOlderRuns = async () => {
+      if (olderRuns) return;
+      olderRuns = [];
+      for (let next = await runs.next(); ; next = await runs.next()) {
+        if (next.done) { complete = next.value; break; }
+        const older = next.value;
+        if (attemptCount(older) > 1) oldestRerunId = older.id as number;
+        olderRuns.push(older);
       }
-      return complete && oldestRerunId >= id;
     };
     const historyRuns = async function* () {
       for (let next = await runs.next(); ; next = await runs.next()) {
@@ -188,28 +183,50 @@ export class HostedGitHub {
       }
       if (!complete) throw new Error("maintenance-outcome-unavailable");
     };
-    const retain = async (outcome: MaintenanceOutcome, id: number, attempt: number) => {
-      if (outcome.retryBlocked || (outcome.ordinaryFailures !== undefined && await canUseCheckpoint(id, attempt))) {
+    const retain = async (outcome: MaintenanceOutcome, run: Record<string, unknown>, id: number, attempt: number) => {
+      if (reset) {
+        // A reset on a late attempt cannot safely replace a boundary selected in run-ID order.
+        if (outcome.retryBlocked) throw new Error("maintenance-outcome-unavailable");
+        const { ordinaryFailures: _, ...afterReset } = outcome;
+        lateOutcomes.push(afterReset);
+        return false;
+      }
+      if (outcome.retryBlocked) {
+        await loadOlderRuns();
+        if (!complete) throw new Error("maintenance-outcome-unavailable");
+        const started = typeof run.run_started_at === "string" ? Date.parse(run.run_started_at) : NaN;
+        reset = { id, started, index: outcomes.length };
         outcomes.push(outcome);
-        return true;
+        return false;
       }
-      if (outcome.ordinaryFailures === undefined) outcomes.push(outcome);
-      else {
-        // The reducer must not stop at (or add debt from) a discarded snapshot.
-        const { ordinaryFailures: _, ...denial } = outcome;
-        outcomes.push(denial);
+      if (outcome.ordinaryFailures !== undefined && attempt === 1) {
+        await loadOlderRuns();
+        if (complete && oldestRerunId >= id) {
+          outcomes.push(outcome);
+          return true;
+        }
       }
+      // The reducer must not stop at (or add debt from) a discarded snapshot.
+      const { ordinaryFailures: _, ...withoutCheckpoint } = outcome;
+      outcomes.push(withoutCheckpoint);
       return false;
     };
     for await (const latest of historyRuns()) {
       const id = latest.id as number; const attempts = attemptCount(latest);
+      if (reset && (id >= reset.id || attempts === 1)) continue;
       const artifacts = await this.list(`${root}/actions/runs/${id}/artifacts`, "artifacts");
       for (let number = attempts; number >= 1; number--) {
+        if (reset && (id >= reset.id || number === 1)) break;
         const attempt = String(number);
         if (String(id) === process.env.GITHUB_RUN_ID && attempt === process.env.GITHUB_RUN_ATTEMPT) continue;
         const run = asRecord(await this.api(`${root}/actions/runs/${id}/attempts/${attempt}`));
         if (!run || !validRun(run, id, number)) throw new Error("maintenance-outcome-origin-invalid");
         if (run.status !== "completed") continue;
+        if (reset) {
+          const started = typeof run.run_started_at === "string" ? Date.parse(run.run_started_at) : NaN;
+          if (!Number.isFinite(started) || !Number.isFinite(reset.started) || started === reset.started) throw new Error("maintenance-outcome-unavailable");
+          if (started < reset.started) continue;
+        }
         const selectedName = `maintenance-selection-${candidateVersion}-${id}-${attempt}`;
         const selected = artifacts.some(artifact => artifact.name === selectedName);
         const matches = artifacts.filter(artifact => artifact.name === outcomeArtifactName(String(id), attempt));
@@ -229,7 +246,7 @@ export class HostedGitHub {
           const jobs = await this.list(`${root}/actions/runs/${id}/attempts/${attempt}/jobs?filter=all`, "jobs");
           const denial = translationAccessDenial(run, jobs, baseSha, candidateVersion);
           if (denial && !otherSelection) {
-            if (await retain(denial, id, number)) return outcomes.reverse();
+            if (await retain(denial, run, id, number)) return outcomes.reverse();
             continue;
           }
           // Failed discovery before selection must remain harmless, but started preparation cannot disappear.
@@ -261,10 +278,11 @@ export class HostedGitHub {
           if (outcome.baseSha !== baseSha || (selected && outcome.candidateVersion !== candidateVersion)) throw new Error("maintenance-outcome-origin-invalid");
           if (outcome.retryBlocked && run.event !== "workflow_dispatch") throw new Error("maintenance-outcome-origin-invalid");
           if (outcome.ordinaryFailures !== undefined && run.conclusion !== "failure") throw new Error("maintenance-outcome-origin-invalid");
-          if (outcome.candidateVersion === candidateVersion && await retain(outcome, id, number)) return outcomes.reverse();
+          if (outcome.candidateVersion === candidateVersion && await retain(outcome, run, id, number)) return outcomes.reverse();
         } finally { await rm(directory, { recursive: true, force: true }); }
       }
     }
+    if (reset) return [...outcomes.slice(0, reset.index), ...lateOutcomes, outcomes[reset.index]!].reverse();
     return outcomes.reverse();
   }
   async download(identity: MaintenanceIdentity): Promise<string> {

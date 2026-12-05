@@ -141,7 +141,21 @@ for (const [retryable, reset, ordinaryFailures, expectedDebt] of [[false, false,
   ]);
   const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
   expect(preparationDebt(history, baseSha, candidateVersion, false)).toBe(expectedDebt);
-  expect(fixture.requests.some(path => path.includes("/runs/200/attempts/2"))).toBe(!reset);
+  expect(fixture.requests.some(path => path.endsWith("/actions/artifacts/2002/zip"))).toBe(!reset);
+});
+
+test("a partial attempt started after a manual reset counts against the reset budget", async () => {
+  const outcome = { schemaVersion: 1, baseSha, candidateVersion, outcome: "blocked" };
+  const fixture = await transport([
+    { id: 200, attempt: 2, attemptStarts: ["2026-01-01T00:00:00Z", "2026-01-03T00:00:00Z"], attemptValues: [
+      { ...outcome, stage: "translate", reason: "model-http-403", retryable: true },
+      { ...outcome, stage: "verify", reason: "candidate-content-invalid", retryable: false },
+    ] },
+    { id: 201, attemptStarts: ["2026-01-02T00:00:00Z"], missing: true, marker: { reset: true } },
+  ]);
+  const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
+  expect(preparationDebt(history, baseSha, candidateVersion, false)).toBe(null);
+  expect(fixture.requests.some(path => path.includes("/runs/200/attempts/2"))).toBe(true);
 });
 
 test("a checkpoint cannot hide history behind GitHub's filtered run cap", async () => {
@@ -149,14 +163,13 @@ test("a checkpoint cannot hide history behind GitHub's filtered run cap", async 
   await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow("maintenance-outcome-unavailable");
 });
 
-test("a visible explicit reset still bounds fallback when the run list is truncated", async () => {
+test("a visible reset cannot hide later attempts when the run list is truncated", async () => {
   const fixture = await transport([
     { id: 428, missing: true },
     { id: 429, missing: true, marker: { reset: true } },
     { id: 430, missing: true, marker: { name: `${markerName(1)} ordinary_failures=1` } },
   ], baseSha, 1001);
-  const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
-  expect(canStartPreparation(history, baseSha, candidateVersion, false)).toBe(true);
+  await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow("maintenance-outcome-unavailable");
   expect(fixture.requests.some(path => path.includes("/runs/428/"))).toBe(false);
 });
 
@@ -208,7 +221,7 @@ for (const patch of [
   { expiredAt: "invalid" },
   { value: { schemaVersion: 1, baseSha, candidateVersion, stage: "verify", outcome: "blocked", reason: "model-http-403", retryable: true } },
   { httpStatus: 403 },
-] satisfies Partial<Cycle>[]) test(`marker cannot override malformed or refused artifact ${JSON.stringify(patch)}`, async () => {
+] satisfies Partial<MarkerCycle>[]) test(`marker cannot override malformed or refused artifact ${JSON.stringify(patch)}`, async () => {
   const fixture = await transport([{ id: 128, marker: {}, ...patch }]);
   await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow();
 });
