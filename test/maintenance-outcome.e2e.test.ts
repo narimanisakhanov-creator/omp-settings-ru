@@ -393,6 +393,10 @@ for (const checkoutBase of ["queued", "advanced"] as const) test(`queued produce
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   expect(code).toBe(1);
   expect(stderr).toContain(checkoutBase === "queued" ? "trusted-code-not-accepted-main" : "trusted-discovery-run-base-mismatch");
+  const events = stderr.split(/\r?\n/).filter(line => line.startsWith("maintenance-diagnostic ")).map(line => JSON.parse(line.slice("maintenance-diagnostic ".length)));
+  expect(events[0]).toMatchObject({ operation: "stage", stage: "discover", phase: "start", runId: "112", attempt: "1" });
+  expect(events.at(-1)).toMatchObject({ operation: "stage", stage: "discover", phase: "failure", elapsedMs: expect.any(Number), retryable: false });
+  expect(stdout).not.toContain("maintenance-diagnostic");
   expect(stdout).not.toContain('"mode":"prepare"');
   const output = await Bun.file(outputs).text();
   expect(output).not.toContain("version=");

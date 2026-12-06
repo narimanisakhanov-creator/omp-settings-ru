@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { parseStrictJSON, asRecord } from "./json";
+import { diagnostic } from "./diagnostics";
 
 export type ModelMessage = { readonly role: "system" | "user"; readonly content: string };
 export type ModelJSONResponse = { readonly value: unknown; readonly bytes: string; readonly sha256: string };
@@ -116,10 +117,16 @@ function contentFromResponse(text: string): string {
 
 export async function requestModelJSON(messages: readonly ModelMessage[]): Promise<ModelJSONResponse> {
   for (let attempt = 0; ; attempt++) {
+    const started = Date.now();
+    diagnostic("model-attempt", { result: "start", attempt: attempt + 1 });
     try {
-      return await requestModelJSONOnce(messages);
+      const result = await requestModelJSONOnce(messages);
+      diagnostic("model-attempt", { result: "success", attempt: attempt + 1, elapsedMs: Date.now() - started });
+      return result;
     } catch (error) {
-      if (!(error instanceof ModelRequestError) || attempt >= 2 || !retryableModelFailure(error)) throw error;
+      const retry = error instanceof ModelRequestError && attempt < 2 && retryableModelFailure(error);
+      diagnostic("model-attempt", { result: "failure", attempt: attempt + 1, elapsedMs: Date.now() - started, code: error instanceof ModelRequestError ? error.code : "unclassified", status: error instanceof ModelRequestError ? error.status : undefined, retry });
+      if (!retry) throw error;
       await Bun.sleep(attempt === 0 ? 1_000 : 2_000);
     }
   }
@@ -154,6 +161,7 @@ async function requestModelJSONOnce(messages: readonly ModelMessage[]): Promise<
       if (controller.signal.aborted) throw new ModelRequestError("model-timeout");
       throw new ModelRequestError("model-request-failed");
     }
+    diagnostic("model-http", { status: response.status });
     if (response.status >= 300 && response.status < 400) throw new ModelRequestError("model-redirect-refused");
     const status = response.status;
     if (!response.ok) throw new ModelRequestError("model-http", Number.isInteger(status) && status >= 100 && status <= 599 ? { status } : undefined);

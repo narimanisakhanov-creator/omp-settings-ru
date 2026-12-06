@@ -1,6 +1,7 @@
 import { appendFile, mkdir, readFile, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { asRecord, parseStrictJSON } from "./maintenance/json";
+import { diagnostic, diagnosticDownload, githubCommandMetadata, githubFailure } from "./maintenance/diagnostics";
 import {
   catalogIdentity,
   findRelease,
@@ -816,8 +817,11 @@ function ghJson(args: readonly string[]): unknown {
 }
 
 function ghMutation(args: readonly string[]): string {
+  const started = performance.now();
   const child = Bun.spawnSync(["gh", ...args], { env: process.env, stdout: "pipe", stderr: "pipe", timeout: 180_000 });
-  if (child.exitCode !== 0) throw new Error(`release-github-command-failed:${new TextDecoder().decode(child.stderr).trim().slice(0, 300)}`);
+  const failure = child.exitCode === 0 ? {} : githubFailure(child.stderr.toString());
+  diagnostic("github-command", { ...githubCommandMetadata(args), ...failure, elapsedMs: Math.round(performance.now() - started), exitCode: child.exitCode });
+  if (child.exitCode !== 0) throw new Error(`release-github-command-failed:${failure.httpStatus ?? failure.networkCategory ?? "command"}`);
   return new TextDecoder().decode(child.stdout);
 }
 
@@ -855,7 +859,7 @@ export function findSuccessfulReleaseRun(repository: string, expected: { tag: st
 }
 
 async function fetchCatalog(repository: string, tag: string): Promise<Uint8Array> {
-  const response = await fetch(`https://github.com/${repository}/releases/download/${tag}/${CATALOG_ASSET}`, { signal: AbortSignal.timeout(120_000) });
+  const response = await diagnosticDownload("tag-catalog", `https://github.com/${repository}/releases/download/${tag}/${CATALOG_ASSET}`, { signal: AbortSignal.timeout(120_000) });
   if (!response.ok) throw new Error(`marketplace-catalog-download-failed:${response.status}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
   if (bytes.byteLength > 1024 * 1024) throw new Error("marketplace-catalog-too-large");
@@ -1113,7 +1117,7 @@ async function proveServedCommand(args: readonly string[]): Promise<void> {
   const release = ghJson([`repos/${repository}/releases/latest`]);
   const bytes = await fetchCatalog(repository, parsed.tag);
   // The public latest/download alias must serve the same bytes as the exact tag asset.
-  const latest = await fetch(`https://github.com/${repository}/releases/latest/download/${CATALOG_ASSET}`, { signal: AbortSignal.timeout(120_000) });
+  const latest = await diagnosticDownload("latest-catalog", `https://github.com/${repository}/releases/latest/download/${CATALOG_ASSET}`, { signal: AbortSignal.timeout(120_000) });
   if (!latest.ok) throw new Error(`marketplace-latest-catalog-unavailable:${latest.status}`);
   const served = new Uint8Array(await latest.arrayBuffer());
   if (served.byteLength > 1024 * 1024) throw new Error("marketplace-catalog-too-large");
@@ -1153,7 +1157,15 @@ async function main(): Promise<void> {
   };
   const handler = command !== undefined && Object.hasOwn(commands, command) ? commands[command] : undefined;
   if (!handler) throw new Error("usage: manifest|draft|prepublish-source|prepublish|seal|verify-promotion|prove-served");
-  await handler(args.slice(1));
+  const started = performance.now();
+  diagnostic("release", { stage: command, phase: "start" });
+  try {
+    await handler(args.slice(1));
+    diagnostic("release", { stage: command, phase: "success", elapsedMs: Math.round(performance.now() - started) });
+  } catch (error) {
+    diagnostic("release", { stage: command, phase: "failure", elapsedMs: Math.round(performance.now() - started) });
+    throw error;
+  }
 }
 
 if (import.meta.main) await main();

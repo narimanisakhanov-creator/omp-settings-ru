@@ -7,6 +7,7 @@ import { GitHub } from "./github";
 import { asRecord, parseStrictJSON } from "./json";
 import { outcomeArtifactName, parseOutcome, type MaintenanceOutcome } from "./outcome";
 import { parseCandidate, validateBundle, type Candidate } from "./actions-bundle";
+import { diagnostic, githubCommandMetadata, githubFailure, githubStreamFailure } from "./diagnostics";
 export interface MaintenanceIdentity {
   readonly schemaVersion: 1; readonly repository: string; readonly upstreamVersion: string; readonly releaseVersion: string;
   readonly baseSha: string; readonly headSha: string; readonly runId: string; readonly runAttempt: string;
@@ -70,10 +71,12 @@ export class HostedGitHub {
   constructor(readonly policy: ControllerPolicy, private readonly token: string) { this.checks = new GitHub(policy, token); }
   async command(args: readonly string[], write = false): Promise<string> {
     if (write) await this.checks.assertIdentity();
+    const started = performance.now(); let timedOut = false;
     const child = Bun.spawn(["gh", ...args], { env: { ...secretFreeEnvironment(), GH_TOKEN: this.token }, stdout: "pipe", stderr: "pipe" });
-    const timer = setTimeout(() => child.kill(), this.policy.deadlinesMs.command);
+    const timer = setTimeout(() => { timedOut = true; child.kill(); }, this.policy.deadlinesMs.command);
     try {
       const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+      diagnostic("github-command", { ...githubCommandMetadata(args), elapsedMs: Math.round(performance.now() - started), exitCode: code, timedOut, ...(code === 0 ? {} : githubFailure(stderr)) });
       if (code !== 0) {
         const status = args[0] === "api" ? /\(HTTP (\d{3})\)/.exec(stderr)?.[1] : undefined;
         throw new Error(status ? `github-http-${status}` : `github-command-refused:${args[0]}`);
@@ -257,12 +260,16 @@ export class HostedGitHub {
         const directory = await mkdtemp(join(tmpdir(), "omp-outcome-"));
         try {
           const zip = join(directory, "artifact.zip");
-          const child = Bun.spawn(["gh", "api", `${root}/actions/artifacts/${artifact.id}/zip`], { env: { ...secretFreeEnvironment(), GH_TOKEN: this.token }, stdout: "pipe", stderr: "ignore" });
-          const timer = setTimeout(() => child.kill(), this.policy.deadlinesMs.command);
+          const started = performance.now(); let timedOut = false;
+          const child = Bun.spawn(["gh", "api", `${root}/actions/artifacts/${artifact.id}/zip`], { env: { ...secretFreeEnvironment(), GH_TOKEN: this.token }, stdout: "pipe", stderr: "pipe" });
+          const timer = setTimeout(() => { timedOut = true; child.kill(); }, this.policy.deadlinesMs.command);
+          const transportFailure = githubStreamFailure(child.stderr);
           const chunks: Uint8Array[] = []; let size = 0;
           try {
             for await (const chunk of child.stdout) { size += chunk.length; if (size > 128 * 1024) { child.kill(); throw new Error("maintenance-outcome-invalid"); } chunks.push(chunk); }
-            if (await child.exited !== 0) throw new Error("maintenance-outcome-unavailable");
+            const [code, failure] = await Promise.all([child.exited, transportFailure]);
+            diagnostic("github-command", { ...failure, route: "repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip", method: "GET", elapsedMs: Math.round(performance.now() - started), exitCode: code, timedOut });
+            if (code !== 0) throw new Error("maintenance-outcome-unavailable");
           } finally { clearTimeout(timer); }
           await writeFile(zip, Buffer.concat(chunks, size));
           const listing = Bun.spawnSync(["unzip", "-Z1", zip], { env: secretFreeEnvironment(), stdout: "pipe", stderr: "ignore", timeout: this.policy.deadlinesMs.command });
@@ -305,9 +312,14 @@ export class HostedGitHub {
       const metadata = asRecord(await this.api(`repos/${this.policy.repository}/actions/artifacts/${identity.artifactId}`));
       if (!metadata || metadata.expired !== false || typeof metadata.size_in_bytes !== "number" || metadata.size_in_bytes > 256 * 1024 * 1024) throw new Error("artifact-expired-or-too-large");
       const zip = join(root, "artifact.zip");
+      const started = performance.now(); let timedOut = false;
       const proc = Bun.spawn(["gh", "api", `repos/${this.policy.repository}/actions/artifacts/${identity.artifactId}/zip`], { env: { ...secretFreeEnvironment(), GH_TOKEN: this.token }, stdout: Bun.file(zip), stderr: "pipe" });
-      const timer = setTimeout(() => proc.kill(), this.policy.deadlinesMs.command);
-      try { if (await proc.exited !== 0) throw new Error("artifact-download-refused"); } finally { clearTimeout(timer); }
+      const timer = setTimeout(() => { timedOut = true; proc.kill(); }, this.policy.deadlinesMs.command);
+      try {
+        const [code, failure] = await Promise.all([proc.exited, githubStreamFailure(proc.stderr)]);
+        diagnostic("github-command", { ...failure, route: "repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip", method: "GET", elapsedMs: Math.round(performance.now() - started), exitCode: code, timedOut });
+        if (code !== 0) throw new Error("artifact-download-refused");
+      } finally { clearTimeout(timer); }
       const listing = Bun.spawnSync(["unzip", "-Z1", zip], { env: secretFreeEnvironment(), stdout: "pipe", stderr: "pipe" });
       if (listing.exitCode) throw new Error("artifact-zip-invalid");
       const paths = listing.stdout.toString().trim().split("\n").filter(path => !path.endsWith("/"));
@@ -331,9 +343,14 @@ export class HostedGitHub {
     try {
       const askpass = join(directory, "askpass.sh");
       await writeFile(askpass, '#!/bin/sh\ncase "$1" in *Username*) printf "%s\\n" "x-access-token";; *Password*) printf "%s\\n" "$MAINTENANCE_GIT_TOKEN";; *) exit 1;; esac\n', { mode: 0o700 });
+      const started = performance.now(); let timedOut = false;
       const proc = Bun.spawn(["git", "-c", "credential.helper=", "push", `https://github.com/${this.policy.repository}.git`, `${head}:refs/heads/${branch}`], { cwd: checkout, env: { ...secretFreeEnvironment(), GIT_ASKPASS: askpass, MAINTENANCE_GIT_TOKEN: this.token }, stdout: "pipe", stderr: "pipe" });
-      const timer = setTimeout(() => proc.kill(), this.policy.deadlinesMs.command);
-      try { if (await proc.exited !== 0) throw new Error("candidate-push-refused"); } finally { clearTimeout(timer); }
+      const timer = setTimeout(() => { timedOut = true; proc.kill(); }, this.policy.deadlinesMs.command);
+      try {
+        const code = await proc.exited;
+        diagnostic("github-command", { route: "git-push", method: "COMMAND", elapsedMs: Math.round(performance.now() - started), exitCode: code, timedOut });
+        if (code !== 0) throw new Error("candidate-push-refused");
+      } finally { clearTimeout(timer); }
     } finally { await rm(directory, { recursive: true, force: true }); }
   }
 }

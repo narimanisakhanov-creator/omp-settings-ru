@@ -12,6 +12,7 @@ import {
   waitForCheckRun,
   type MarketplaceCatalog,
 } from "./marketplace-catalog";
+import { diagnostic } from "./maintenance/diagnostics";
 
 /**
  * Promote a release that already carries its marketplace catalog.
@@ -71,10 +72,13 @@ export function promoteRelease(tag: string, repository: string): void {
 
 export async function publishMarketplaceIndex(options: PublishOptions): Promise<PublishResult> {
   const {tag, repository} = options;
+  diagnostic("marketplace", { stage: "resolve-tag" });
   const targetCommitSha = tagCommit(repository, tag);
+  diagnostic("marketplace", { stage: "wait-checks", targetCommitSha });
   const runId = await waitForCheckRun(repository, targetCommitSha, options.checkRunTimeoutMs);
   const state = readReleaseState(tag, repository);
   if (!state.draft) {
+    diagnostic("marketplace", { stage: "prove-existing-release", runId });
     // Rerun after a successful promotion: prove the live release and the served channel again.
     const published = await loadVerifiedCatalog(tag, runId, undefined, repository);
     const identity = catalogIdentity(published.catalog, "marketplace-published");
@@ -83,14 +87,18 @@ export async function publishMarketplaceIndex(options: PublishOptions): Promise<
     if (served === null || served.version !== identity.version || served.sha !== identity.sha) throw new Error("marketplace-served-identity-mismatch");
     return {decision: "identical", checkRun: runId, catalog: published.catalog};
   }
+  diagnostic("marketplace", { stage: "prove-draft-assets", runId });
   const {evidence, catalogBytes} = await draftCatalogEvidence(tag, runId, repository);
   const catalog = JSON.parse(new TextDecoder().decode(catalogBytes)) as unknown;
   const errors = validatePrepublicationCatalog(catalog, evidence, repository);
   if (errors.length > 0) throw new Error(`marketplace-prepublication-rejected:${errors.join(",")}`);
   const next = catalog as MarketplaceCatalog;
+  diagnostic("marketplace", { stage: "compare-served-channel" });
   const served = await servedChannelIdentity(repository);
   if (decideMarketplaceIndexPublish(served, next) === "identical") return {decision: "identical", checkRun: runId, catalog: next};
+  diagnostic("marketplace", { stage: "promote-draft" });
   promoteRelease(tag, repository);
+  diagnostic("marketplace", { stage: "prove-published-release" });
   const verified = await loadVerifiedCatalog(tag, runId, undefined, repository);
   const identity = catalogIdentity(verified.catalog, "marketplace-published");
   if (identity.sha !== targetCommitSha) throw new Error("marketplace-published-sha-mismatch");
@@ -113,6 +121,7 @@ async function main(): Promise<void> {
     checkRunTimeoutMs: args.includes("--timeout-ms") ? Number(value("--timeout-ms")) : 1_800_000,
   });
   console.log(JSON.stringify(result, null, 2));
+  diagnostic("marketplace", { stage: "complete", decision: result.decision });
 }
 
 if (import.meta.main) await main();

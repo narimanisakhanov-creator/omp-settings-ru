@@ -433,13 +433,21 @@ test("expired owned candidate is closed and exact bare remote branch retired wit
   await writeFile(transport, `const args=process.argv.slice(2); if(args[0]!=="api")throw new Error("refused"); let method="GET";let endpoint="";const body={};for(let i=1;i<args.length;i++){if(args[i]==="--method")method=args[++i];else if(args[i]==="-f"||args[i]==="-F"){const value=args[++i];const at=value.indexOf("=");body[value.slice(0,at)]=value.slice(at+1);}else endpoint=args[i];}const response=await fetch(${JSON.stringify(server.url.href)}+endpoint,{method,headers:{authorization:"Bearer "+process.env.GH_TOKEN,"content-type":"application/json"},...(method==="GET"||method==="DELETE"?{}:{body:JSON.stringify(body)})});if(!response.ok){console.error("HTTP "+response.status);process.exit(1)}process.stdout.write(await response.text());`);
   const spawn = Bun.spawn;
   spyOn(Bun, "spawn").mockImplementation(((command: string[], options: Bun.SpawnOptions.OptionsObject<"pipe", "pipe", "pipe">) => command[0] === "gh" ? spawn([process.execPath, transport, ...command.slice(1)], options) : spawn(command, options)) as typeof Bun.spawn);
+  const previousActions = process.env.GITHUB_ACTIONS;
+  process.env.GITHUB_ACTIONS = "true";
+  const diagnosticLines: string[] = [];
+  spyOn(console, "error").mockImplementation((...values: unknown[]) => { diagnosticLines.push(values.map(String).join(" ")); });
   try {
     expect(await finalizeCandidate(repo, "18.9.0", new HostedGitHub(policy, "fixture-token"))).toBe("retired");
+    const diagnostics = diagnosticLines.filter(line => line.startsWith("maintenance-diagnostic ")).map(line => JSON.parse(line.slice("maintenance-diagnostic ".length)));
+    expect(diagnostics.some(row => row.stage === "retire-mutation")).toBe(true);
+    expect(diagnostics.some(row => row.stage === "retired")).toBe(true);
+    expect(diagnosticLines.join("")).not.toContain("fixture-token");
     expect(closed).toBe(true);
     expect(git(bare, "rev-parse", "refs/heads/main")).toBe(base);
     expect(git(bare, "for-each-ref", "--format=%(refname)", "refs/heads/upgrade/")).toBe("");
     expect(git(bare, "for-each-ref", "--format=%(refname)", "refs/tags/")).toBe("");
-  } finally { mock.restore(); server.stop(true); }
+  } finally { if (previousActions === undefined) delete process.env.GITHUB_ACTIONS; else process.env.GITHUB_ACTIONS = previousActions; mock.restore(); server.stop(true); }
 }, 30000);
 
 test("fresh translation CLI writes strict catalog without invoking a semantic reviewer", async () => {

@@ -72,7 +72,7 @@ else if(args[0]!=="api") throw new Error("fixture refuses unknown command");
 const headers = {};
 for(let i=2;i<args.length;i++) if(args[i]==="-H") { const [name,...value]=args[++i].split(":");headers[name]=value.join(":").trim(); }
 const response = await fetch(process.env.FIXTURE_GITHUB + "/" + path,{headers,method});
-if(!response.ok) { console.error("(HTTP "+response.status+")"); process.exit(1); }
+if(!response.ok) { console.error("(HTTP "+response.status+") "+await response.text()); process.exit(1); }
 const bytes = Buffer.from(await response.arrayBuffer());
 if(directory) {mkdirSync(directory,{recursive:true});writeFileSync(join(directory,"receipt.json"),bytes);} else process.stdout.write(bytes);
 `;
@@ -154,6 +154,52 @@ async function saveRoutes() { await writeFile(join(root, "routes.json"), JSON.st
 async function requests(): Promise<{key: string; accept: string | null}[]> {
   return (await readFile(join(root, "requests.log"), "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
 }
+
+test("github read failure reports safe route and HTTP status without leaking external content", async () => {
+  const github = await fixture();
+  const secret = "fake-credential-payload-query";
+  routes[`/repos/${repository}/git/ref/heads/main`] = {status: 403, body: Buffer.from(secret).toString("base64")};
+  await saveRoutes();
+  const old = process.env.GITHUB_ACTIONS;
+  process.env.GITHUB_ACTIONS = "true";
+  let output = "";
+  spyOn(console, "error").mockImplementation((...args: unknown[]) => { output += `${args.join(" ")}\n`; });
+  try {
+    await expect(github.mainSha()).rejects.toThrow("github-read-unavailable");
+    const records = output.trim().split("\n").map(line => JSON.parse(line.replace(/^maintenance-diagnostic /, "")));
+    expect(records).toContainEqual(expect.objectContaining({route: "repos/{owner}/{repo}/git/ref/heads/{ref}", method: "GET", httpStatus: 403}));
+    expect(output).not.toContain(secret);
+    expect(output).not.toContain(repository);
+    expect(output).not.toContain("?");
+  } finally {
+    if (old === undefined) delete process.env.GITHUB_ACTIONS; else process.env.GITHUB_ACTIONS = old;
+  }
+}, 30000);
+test("hosted GitHub logs safe success and failure metadata without query or stderr leaks", async () => {
+  await fixture();
+  const secret = "fake-credential-payload-query";
+  const path = `repos/${repository}/actions/runs?head_sha=${secret}`;
+  routes[`/${path}`] = {status: 403, body: Buffer.from(secret).toString("base64")};
+  await saveRoutes();
+  const old = process.env.GITHUB_ACTIONS;
+  process.env.GITHUB_ACTIONS = "true";
+  let output = "";
+  spyOn(console, "error").mockImplementation((...args: unknown[]) => { output += `${args.join(" ")}\n`; });
+  try {
+    const github = new HostedGitHub(policy, secret);
+    await expect(github.api(path)).rejects.toThrow("github-http-403");
+    await github.api("user");
+    const records = output.trim().split("\n").map(line => JSON.parse(line.replace(/^maintenance-diagnostic /, "")));
+    expect(records).toContainEqual(expect.objectContaining({route: "repos/{owner}/{repo}/actions/runs", method: "GET", httpStatus: 403, exitCode: 1, timedOut: false, elapsedMs: expect.any(Number)}));
+    expect(records).toContainEqual(expect.objectContaining({route: "user", method: "GET", exitCode: 0, timedOut: false}));
+    expect(output).not.toContain(secret);
+    expect(output).not.toContain(repository);
+    expect(output).not.toContain("?");
+  } finally {
+    if (old === undefined) delete process.env.GITHUB_ACTIONS; else process.env.GITHUB_ACTIONS = old;
+  }
+}, 30000);
+
 
 test("production adapter approves real-shaped check suites only after joining authoritative Actions jobs", async () => {
   const github = await fixture();
