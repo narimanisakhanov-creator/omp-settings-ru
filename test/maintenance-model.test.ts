@@ -16,6 +16,30 @@ function configure(url: string) { process.env.MAINTENANCE_API_KEY = "secret"; pr
 const messages = [{ role: "user" as const, content: "translate" }];
 
 describe("strict model JSON client", () => {
+  test("reports a 403 without exposing provider data or configuration", async () => {
+    const secret = "sensitive-provider-value";
+    const { instance, url } = await server(secret, { status: 403 });
+    const previousActions = process.env.GITHUB_ACTIONS;
+    const previousError = console.error;
+    const lines: string[] = [];
+    try {
+      configure(url);
+      process.env.MAINTENANCE_API_KEY = secret;
+      process.env.MAINTENANCE_MODEL = secret;
+      process.env.GITHUB_ACTIONS = "true";
+      console.error = (...args: unknown[]) => { lines.push(args.join(" ")); };
+      await expect(requestModelJSON([{ role: "user", content: secret }])).rejects.toThrow("model-http-403");
+      const events = lines.filter(line => line.startsWith("maintenance-diagnostic ")).map(line => JSON.parse(line.slice("maintenance-diagnostic ".length)));
+      expect(events.some(event => event.operation === "model-attempt" && event.status === 403 && event.result === "failure" && event.attempt === 1)).toBe(true);
+      expect(lines.join("\n")).not.toContain(secret);
+      expect(lines.join("\n")).not.toContain(url);
+    } finally {
+      console.error = previousError;
+      if (previousActions === undefined) delete process.env.GITHUB_ACTIONS; else process.env.GITHUB_ACTIONS = previousActions;
+      instance.stop();
+    }
+  });
+
   test("posts the exact OpenAI-compatible envelope and returns exact content bytes/hash", async () => {
     const content = '{"label":"Перевод"}';
     const { instance, url } = await server(request => {

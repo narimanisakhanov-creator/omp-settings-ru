@@ -14,6 +14,7 @@ import { approvedDelta, dispose, exportHostSnapshot, hostAliasOf, lockVerdict, p
 import { catalogEntries, catalogDelta, identitiesOf, markerPairsOf, translationIdentitiesOf, validateSemantic, type SemanticEvidence } from "./semantic";
 import { snapshotValue } from "./snapshots";
 import type { ControllerPolicy } from "./contracts";
+import { diagnostic } from "./diagnostics";
 
 const platforms = SNAPSHOT_PLATFORMS;
 export interface SupportedHosts { schemaVersion: number; versions: { version: string; package: string; platforms: string[]; baselines: Record<string, string> }[]; historical?: { version: string; package: string; platforms: string[]; baselines: Record<string, string> }[]; [key: string]: unknown }
@@ -83,14 +84,19 @@ export async function prepareCandidate(checkout: string, output: string, candida
   let worktree: string | undefined;
   let failed = false;
   try {
+    diagnostic("candidate-prepare", { stage, result: "start" });
     await mkdir(output, { recursive: false });
     stage = "worktree";
+    diagnostic("candidate-prepare", { stage, result: "start" });
     worktree = await createCandidateWorktree(checkout, candidate.baseSha);
     stage = "install";
+    diagnostic("candidate-prepare", { stage, result: "start" });
     await runTrustedCommand(worktree, ["bun", "install", "--frozen-lockfile", "--ignore-scripts"], policy.deadlinesMs.verification, undefined, false);
     stage = "upgrade";
+    diagnostic("candidate-prepare", { stage, result: "start" });
     await runTrustedCommand(worktree, ["bun", "scripts/upgrade-host.ts", candidate.upstreamVersion], policy.deadlinesMs.verification, undefined, false);
     stage = "manifest";
+    diagnostic("candidate-prepare", { stage, result: "start" });
     const manifest = JSON.parse(await Bun.file(join(worktree, "package.json")).text()) as { version: string };
     manifest.version = candidate.releaseVersion;
     await Bun.write(join(worktree, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
@@ -102,7 +108,9 @@ export async function prepareCandidate(checkout: string, output: string, candida
     for (const platform of platforms) {
       const snapshotOutput = join(worktree, ".registry-snapshot.json");
       stage = "export";
+      diagnostic("registry-export", { platform, result: "start" });
       await runTrustedCommand(worktree, ["bun", "scripts/matrix-registry-worker.ts", hostAliasOf(candidate.upstreamVersion), candidate.upstreamVersion, platform, snapshotOutput], policy.deadlinesMs.verification, undefined, false);
+      diagnostic("registry-export", { platform, result: "success" });
       stage = "snapshot";
       const snapshot = snapshotValue(parseStrictJSON(await Bun.file(snapshotOutput).text()), candidate.upstreamVersion, platform);
       await rm(snapshotOutput);
@@ -110,17 +118,22 @@ export async function prepareCandidate(checkout: string, output: string, candida
       await Bun.write(join(worktree, snapshotPath(candidate.upstreamVersion, platform)), bytes);
     }
     stage = "input";
+    diagnostic("candidate-prepare", { stage, result: "start" });
     for (const version of target) for (const platform of platforms) snapshots.push(snapshotValue(parseStrictJSON(await Bun.file(join(worktree, snapshotPath(version, platform))).text()), version, platform));
     await Bun.write(join(output, "input.json"), JSON.stringify({ snapshots }) + "\n");
     stage = "save";
+    diagnostic("candidate-prepare", { stage, result: "start" });
     await saveCandidateData(worktree, output, candidate);
+    diagnostic("candidate-prepare", { stage, result: "success" });
   } catch (error) {
     failed = true;
+    diagnostic("candidate-prepare", { stage, result: "failure" });
     throw new PreparationError(stage, error);
   } finally {
     if (worktree) {
       try { await removeCandidateWorktree(checkout, worktree); }
       catch (error) {
+        diagnostic("candidate-prepare", { stage: "cleanup", result: "failure" });
         const cleanup = new PreparationError("cleanup", error);
         if (!failed) throw cleanup;
         // Report cleanup too, without replacing the primary stage failure.
@@ -218,10 +231,12 @@ export async function validatePublishedCandidate(checkout: string, root: string,
     const lock = lockVerdict(prepared.lock, git(checkout, ["show", `${candidate.headSha}:bun.lock`]), Bun.version);
     if ("failure" in lock) throw new Error(lock.failure);
     for (const platform of platforms) {
+      diagnostic("native-export", { platform, result: "start" });
       const exported = await exportHostSnapshot({ root: prepared.root, alias: hostAliasOf(candidate.upstreamVersion), version: candidate.upstreamVersion, platform, lock: prepared.lock, deadlineMs: policy.deadlinesMs.verification });
-      if ("failure" in exported) throw new Error(exported.failure);
+      if ("failure" in exported) { diagnostic("native-export", { platform, result: "failure" }); throw new Error(exported.failure); }
       const file = await Bun.file(join(root, "data", snapshotPath(candidate.upstreamVersion, platform))).json();
       if (JSON.stringify(snapshotValue(file, candidate.upstreamVersion, platform)) !== JSON.stringify(snapshotValue(exported.snapshot, candidate.upstreamVersion, platform))) throw new Error(`candidate-snapshot-source-mismatch:${candidate.upstreamVersion}-${platform}`);
+      diagnostic("native-export", { platform, result: "success" });
     }
   } finally { await dispose(prepared.root); await removeCandidateWorktree(checkout, measurementCheckout); }
   const currentEntries = catalogEntries(parseCatalogJSON(git(checkout, ["show", `${candidate.headSha}:${CATALOG_PATH}`])));

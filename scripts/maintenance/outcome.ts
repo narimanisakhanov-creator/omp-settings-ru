@@ -1,4 +1,5 @@
 import { appendFile, writeFile } from "node:fs/promises";
+import { diagnostic } from "./diagnostics";
 
 export type OutcomeStage = "discover" | "prepare" | "translate" | "verify" | "publish";
 export type OutcomeResult = "no-work" | "released" | "retired" | "blocked";
@@ -102,6 +103,11 @@ if (import.meta.main) {
     discover: { result: needs.discover?.result ?? "failure", ...needs.discover?.outputs },
   };
   const outcome = outcomeFromJobs(input);
+  for (const stage of STAGES) {
+    const result = input[stage]?.result;
+    diagnostic("outcome.job", { stage, result: result && ["success", "failure", "cancelled", "skipped"].includes(result) ? result : "unknown" });
+  }
+  diagnostic("outcome", { version: outcome?.candidateVersion, baseSha: outcome?.baseSha, stage: outcome?.stage, result: outcome?.outcome ?? "no-candidate", retryable: outcome?.retryable, retryBlocked: outcome?.retryBlocked });
   if (outcome) await writeOutcome("maintenance-outcome.json", outcome);
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `upload=${outcome !== null}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, outcome ? `\n${JSON.stringify(outcome)}\n` : "\nNo candidate selected; outcome artifact intentionally omitted.\n");

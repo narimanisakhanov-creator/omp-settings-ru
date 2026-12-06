@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { diagnostic, diagnosticDownload, githubCommandMetadata, githubFailure } from "./maintenance/diagnostics";
 
 export interface MarketplaceGithubSource {
   readonly source: "github";
@@ -277,8 +278,11 @@ export function findRelease(tag: string, repository = REPOSITORY): unknown {
  * before promotion; the asset API with an octet-stream Accept header is the only route.
  */
 export async function downloadReleaseAsset(repository: string, assetId: number, token?: string): Promise<Uint8Array> {
+  const started = performance.now();
   const result = Bun.spawnSync(["gh", "api", `repos/${repository}/releases/assets/${assetId}`, "-H", "Accept: application/octet-stream"], {env: token ? {...process.env, GH_TOKEN: token} : process.env, stdout: "pipe", stderr: "pipe", timeout: 180_000});
-  if (result.exitCode !== 0) throw new Error(`marketplace-asset-download-failed:${result.stderr.toString().trim()}`);
+  const failure = result.exitCode === 0 ? {} : githubFailure(result.stderr.toString());
+  diagnostic("github-command", { route: "repos/{owner}/{repo}/releases/assets/{asset_id}", method: "GET", ...failure, elapsedMs: Math.round(performance.now() - started), exitCode: result.exitCode });
+  if (result.exitCode !== 0) throw new Error(`marketplace-asset-download-failed:${failure.httpStatus ?? failure.networkCategory ?? "command"}`);
   return new Uint8Array(result.stdout);
 }
 
@@ -406,10 +410,13 @@ export async function draftCatalogEvidence(tag: string, runId: string, repositor
  * but cannot be parsed is a malformed channel and refuses here rather than being ignored.
  */
 export async function servedChannelIdentity(repository = REPOSITORY, token?: string): Promise<IndexPluginIdentity | null> {
+  const started = performance.now();
   const listed = Bun.spawnSync(["gh", "api", `repos/${repository}/releases/latest`], {env: token ? {...process.env, GH_TOKEN: token} : process.env, stdout: "pipe", stderr: "pipe", timeout: 30_000});
+  const failure = listed.exitCode === 0 ? {} : githubFailure(listed.stderr.toString());
+  diagnostic("github-command", { route: "repos/{owner}/{repo}/releases/latest", method: "GET", ...failure, elapsedMs: Math.round(performance.now() - started), exitCode: listed.exitCode });
   if (listed.exitCode !== 0) {
     if (/HTTP 404/.test(listed.stderr.toString())) return null;
-    throw new Error(`marketplace-served-release-unavailable:${listed.stderr.toString().trim()}`);
+    throw new Error(`marketplace-served-release-unavailable:${failure.httpStatus ?? failure.networkCategory ?? "command"}`);
   }
   const release = readRelease(JSON.parse(listed.stdout.toString()) as unknown, repository);
   const catalogAsset = release.assets.find(asset => asset.name === CATALOG_ASSET);
@@ -436,8 +443,11 @@ function arg(args: string[], name: string): string {
 }
 
 export function runGh(args: string[], token?: string): string {
+  const started = performance.now();
   const result = Bun.spawnSync(["gh", "api", ...args], { env: token ? {...process.env, GH_TOKEN: token} : process.env, stdout: "pipe", stderr: "pipe", timeout: 30000 });
-  if (result.exitCode !== 0) throw new Error(`marketplace-github-api-failed:${result.stderr.toString().trim()}`);
+  const failure = result.exitCode === 0 ? {} : githubFailure(result.stderr.toString());
+  diagnostic("github-command", { ...githubCommandMetadata(["api", ...args]), ...failure, elapsedMs: Math.round(performance.now() - started), exitCode: result.exitCode });
+  if (result.exitCode !== 0) throw new Error(`marketplace-github-api-failed:${failure.httpStatus ?? failure.networkCategory ?? "command"}`);
   return result.stdout.toString();
 }
 
@@ -456,7 +466,7 @@ export function tagCommit(repository: string, tag: string, token?: string): stri
 }
 
 async function download(url: string): Promise<Uint8Array> {
-  const response = await fetch(url);
+  const response = await diagnosticDownload("marketplace-release-asset", url);
   if (!response.ok) throw new Error(`marketplace-release-asset-download-failed:${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
 }

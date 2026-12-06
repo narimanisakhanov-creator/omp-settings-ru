@@ -16,9 +16,26 @@ import { selectFixedHostAsset } from "./ci/prepare-host";
 import { SUPPORTED_HOSTS, validateSupportedHostsManifest } from "./maintenance/paths";
 import { pendingWindowVersions, selectUpstreamWindow } from "./maintenance/upstream-window";
 import { preparationDebt, classifyOutcomeReason, sanitizeOutcomeReason, type MaintenanceOutcome, type OutcomeStage } from "./maintenance/outcome";
+import { diagnostic } from "./maintenance/diagnostics";
 
 const REGISTRY_LIMIT = 32 * 1024 * 1024;
 const REGISTRY_TIMEOUT_MS = 30_000;
+
+async function fetchRegistryJSON(url: string, resource: string, version?: string): Promise<unknown> {
+  const started = performance.now();
+  diagnostic("registry", { resource, version, phase: "start", timeoutMs: REGISTRY_TIMEOUT_MS });
+  try {
+    const result = await fetchJSONBounded(url);
+    diagnostic("registry", { resource, version, phase: "success", elapsedMs: Math.round(performance.now() - started) });
+    return result;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    const status = /^registry-http-([1-5][0-9]{2})$/.exec(message)?.[1];
+    const kind = status ? "http" : message === "registry-timeout" ? "timeout" : message === "registry-network-unconfirmed" ? "network" : message === "registry-response-too-large" ? "size-limit" : "response-unusable";
+    diagnostic("registry", { resource, version, phase: "failure", kind, status: status ? Number(status) : undefined, elapsedMs: Math.round(performance.now() - started) });
+    throw error;
+  }
+}
 
 async function fetchJSONBounded(url: string): Promise<unknown> {
   let response: Response;
@@ -56,6 +73,7 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
   if (paused === "true") return { mode: "blocked", baseSha, reason: "maintenance-paused" };
   if (requested && !stableVersion.test(requested)) throw new Error("requested-stable-version-required");
   const pending: string[] = [];
+  diagnostic("discover.pending-candidates", { phase: "start" });
   for (const { pr, identity } of await github.ownedPulls()) {
     const release = await github.checks.releaseState(`v${identity.releaseVersion}`);
     let published = false;
@@ -102,6 +120,7 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
       }
     }
     pending.push(identity.upstreamVersion);
+    diagnostic("discover.pending-candidate", { version: identity.upstreamVersion, releaseVersion: identity.releaseVersion, producerRunId: identity.runId, merged, baseDrift });
   }
   if (pending.length > 1) throw new Error("multiple-unfinished-maintenance-candidates");
   if (pending.length) return { mode: "resume", candidateVersion: pending[0]!, baseSha };
@@ -112,11 +131,12 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
   const support = validateSupportedHostsManifest(parseStrictJSON(git(checkout, ["show", `${baseSha}:${SUPPORTED_HOSTS}`])));
   const active = new Set(support.versions.map(row => row.version));
   const serviced = new Set([...active, ...(support.historical ?? []).map(row => row.version)]);
-  const metadata = await fetchJSONBounded("https://registry.npmjs.org/@oh-my-pi%2Fpi-coding-agent");
+  const metadata = await fetchRegistryJSON("https://registry.npmjs.org/@oh-my-pi%2Fpi-coding-agent", "stable-window");
   const target = selectUpstreamWindow(metadata);
   // Latest is not a ceiling for the stable window, but a rollback is still an explicit stop.
   const latest = asRecord(asRecord(metadata)?.["dist-tags"])?.latest;
   if (typeof latest !== "string") throw new Error("registry-window-invalid");
+  diagnostic("discover.window", { pinned, latest: stableVersion.test(latest) ? latest : undefined, target: target.join(" "), activeCount: active.size, latestStable: stableVersion.test(latest) });
   if (compareVersions(latest, pinned) < 0) throw new Error("registry-latest-regressed");
   for (const version of target) if (compareVersions(version, pinned) <= 0 && !active.has(version)) throw new Error("support-window-backfill-required");
   const next = pendingWindowVersions(target, pinned).find(version => !active.has(version));
@@ -131,6 +151,7 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
   if (process.env.RETRY_BLOCKED === "true" && !retryBlocked) throw new Error("retry-blocked-manual-only");
   if (retryBlocked && process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, "\nManual retry_blocked starts a new preparation cycle; CI attempt limits remain unchanged.\n");
   let outcomes: readonly MaintenanceOutcome[];
+  diagnostic("discover.outcomes", { phase: "start", version: candidateVersion, retryBlocked });
   try { outcomes = await github.readOutcomes(baseSha, candidateVersion); }
   catch (error) {
     if (!retryBlocked || !(error instanceof Error) || error.message !== "maintenance-outcome-unavailable") throw error;
@@ -138,21 +159,24 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
     if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, "\nManual reset acknowledges unavailable previous outcome evidence.\n");
   }
   const ordinaryFailures = preparationDebt(outcomes, baseSha, candidateVersion, retryBlocked);
+  diagnostic("discover.outcomes", { phase: ordinaryFailures === null ? "blocked" : "admitted", version: candidateVersion, ordinaryFailures: ordinaryFailures ?? undefined, observed: outcomes.length, retryBlocked });
   if (ordinaryFailures === null) throw new Error("maintenance-outcome-blocked");
   for (const name of ["pi-coding-agent", "pi-natives", "pi-tui", "pi-utils"]) {
     let value: unknown;
-    try { value = await fetchJSONBounded(`https://registry.npmjs.org/@oh-my-pi%2F${name}/${candidateVersion}`); }
+    try { value = await fetchRegistryJSON(`https://registry.npmjs.org/@oh-my-pi%2F${name}/${candidateVersion}`, name, candidateVersion); }
     catch (error) { if (error instanceof Error && error.message === "registry-http-404") throw new Error("companion-package-unavailable"); throw error; }
     const companion = asRecord(value);
     if (companion?.version !== candidateVersion || typeof asRecord(companion?.dist)?.integrity !== "string") throw new Error("companion-package-invalid");
   }
   let native: unknown;
+  diagnostic("discover.native-assets", { phase: "start", version: candidateVersion });
   try { native = await github.api(`repos/can1357/oh-my-pi/releases/tags/v${candidateVersion}`); }
   catch (error) { if (error instanceof Error && error.message === "github-http-404") throw new Error("native-asset-unavailable"); throw error; }
   for (const platform of ["win32", "darwin", "linux"]) {
     const assets = asRecord(native)?.assets;
     if (Array.isArray(assets) && !assets.some(asset => asRecord(asset)?.name === (platform === "win32" ? "omp-windows-x64.exe" : `omp-${platform}-x64`))) throw new Error("native-asset-unavailable");
     selectFixedHostAsset(native, candidateVersion, platform, "x64");
+    diagnostic("discover.native-asset", { phase: "verified", platform, version: candidateVersion });
   }
   return { mode: "prepare", candidateVersion, baseSha, ordinaryFailures };
 }
@@ -162,6 +186,7 @@ function option(args: readonly string[], name: string): string | undefined {
 }
 async function output(discovery: Discovery): Promise<void> {
   console.log(JSON.stringify({ ...discovery, ...(discovery.reason ? { reason: sanitizeOutcomeReason(discovery.reason) } : {}) }));
+  diagnostic("discover.decision", { mode: discovery.mode, version: discovery.candidateVersion, baseSha: /^[a-f0-9]{40}$/.test(discovery.baseSha) ? discovery.baseSha : undefined, ordinaryFailures: discovery.ordinaryFailures });
   const reason = discovery.reason ? sanitizeOutcomeReason(discovery.reason) : "none";
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `mode=${discovery.mode}\n${discovery.candidateVersion ? `version=${discovery.candidateVersion}\n` : ""}base=${discovery.baseSha}\nreason=${reason}\nretryable=${classifyOutcomeReason(reason, "discover")}\n`);
   if (process.env.GITHUB_OUTPUT && discovery.ordinaryFailures !== undefined) await appendFile(process.env.GITHUB_OUTPUT, `ordinary_failures=${discovery.ordinaryFailures}\nadmission_attempt=${process.env.GITHUB_RUN_ATTEMPT ?? ""}\n`);
@@ -181,6 +206,7 @@ async function main(): Promise<void> {
   if (command !== "translate" && git(checkout, ["rev-parse", "HEAD"]) !== accepted.baseSha) throw new Error("trusted-code-not-accepted-main");
   if (command === "discover" && process.env.GITHUB_ACTIONS === "true" && accepted.baseSha !== process.env.GITHUB_SHA) throw new Error("trusted-discovery-run-base-mismatch");
   const { policy, baseSha } = accepted;
+  diagnostic("stage.preflight", { stage: command, phase: "accepted", baseSha: /^[a-f0-9]{40}$/.test(baseSha) ? baseSha : undefined });
   if (command === "translate") {
     if (process.env.MAINTENANCE_GH_TOKEN || process.env.GH_TOKEN || process.env.GITHUB_TOKEN) throw new Error("translation-github-secret-forbidden");
     const { root, candidate } = await translationStage("bundle", async () => {
@@ -193,6 +219,7 @@ async function main(): Promise<void> {
       if (!input || Object.keys(input).join(",") !== "snapshots" || !Array.isArray(input.snapshots)) throw new Error("translation-input-invalid");
       return { snapshots: input.snapshots.map(value => snapshotValue(value)), catalog: parseCatalogJSON(await Bun.file(join(root, "data", CATALOG_PATH)).text()) };
     });
+    diagnostic("translate.input", { version: candidate.upstreamVersion, snapshots: snapshots.length });
     const requests: { messages: readonly { role: string; content: string }[]; bytes: string; sha256: string }[] = [];
     const result = await translationStage("translate", () => translateCandidate({ candidateVersion: candidate.upstreamVersion, snapshots, catalog, request: requestModelJSON, onAccepted: async (messages, response) => {
       requests.push({ messages, bytes: response.bytes, sha256: response.sha256 });
@@ -208,6 +235,7 @@ async function main(): Promise<void> {
       await writeArtifact(join(root, "requests.json"), requests);
       await writeBundleManifest(root, candidate);
     });
+    diagnostic("translate.output", { version: candidate.upstreamVersion, acceptedRequests: requests.length });
     return;
   }
   if (process.env.MAINTENANCE_API_KEY) throw new Error("model-secret-forbidden-in-nontranslation-command");
@@ -247,7 +275,16 @@ class TranslationStageError extends Error {
   constructor(stage: TranslationStage, cause: unknown) { super("translation-stage-failed"); this.name = "TranslationStageError"; this.stage = stage; this.cause = cause; }
 }
 async function translationStage<T>(stage: TranslationStage, body: () => Promise<T> | T): Promise<T> {
-  try { return await body(); } catch (error) { throw error instanceof TranslationStageError ? error : new TranslationStageError(stage, error); }
+  const started = performance.now();
+  diagnostic("translate.step", { stage, phase: "start" });
+  try {
+    const result = await body();
+    diagnostic("translate.step", { stage, phase: "success", elapsedMs: Math.round(performance.now() - started) });
+    return result;
+  } catch (error) {
+    diagnostic("translate.step", { stage, phase: "failure", elapsedMs: Math.round(performance.now() - started) });
+    throw error instanceof TranslationStageError ? error : new TranslationStageError(stage, error);
+  }
 }
 async function writeArtifact(path: string, value: unknown): Promise<void> {
   await translationStage("output", () => Bun.write(path, JSON.stringify(value, null, 2) + "\n"));
@@ -292,14 +329,27 @@ function translationFailure(error: unknown): string {
   const detail = translationDetail(cause);
   return error instanceof TranslationStageError ? `translate-failed:${error.stage}:${detail}` : `translate-failed:${detail}`;
 }
-if (import.meta.main) await main().catch(async error => {
+if (import.meta.main) {
   const command = process.argv[2];
-  const stage: OutcomeStage = command === "discover" || command === "prepare" || command === "translate" || command === "verify" ? command : "publish";
-  const reason = process.argv[2] === "translate"
-    ? translationFailure(error)
-    : command === "prepare" ? (error instanceof PreparationError ? error : new PreparationError("preflight", error)).message
-    : sanitizeOutcomeReason(error instanceof Error ? error.message : "maintenance-action-blocked");
-  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `reason=${reason}\nretryable=${classifyOutcomeReason(reason, stage)}\n`);
-  if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `\nBlocked: ${reason}\n`);
-  console.error(reason); process.exitCode = 1;
-});
+  const stage = command === "publish-candidate" || command === "finalize" || command === "discover" || command === "prepare" || command === "translate" || command === "verify" ? command : "invalid-command";
+  const outcomeStage: OutcomeStage = stage === "discover" || stage === "prepare" || stage === "translate" || stage === "verify" ? stage : "publish";
+  const runId = process.env.GITHUB_RUN_ID ?? "";
+  const attempt = process.env.GITHUB_RUN_ATTEMPT ?? "";
+  const correlation = { stage, runId: /^[1-9][0-9]{0,19}$/.test(runId) ? runId : undefined, attempt: /^[1-9][0-9]{0,5}$/.test(attempt) ? attempt : undefined };
+  const started = performance.now();
+  diagnostic("stage", { ...correlation, phase: "start" });
+  try {
+    await main();
+    diagnostic("stage", { ...correlation, phase: "success", elapsedMs: Math.round(performance.now() - started) });
+  } catch (error) {
+    const reason = command === "translate"
+      ? translationFailure(error)
+      : command === "prepare" ? (error instanceof PreparationError ? error : new PreparationError("preflight", error)).message
+      : sanitizeOutcomeReason(error instanceof Error ? error.message : "maintenance-action-blocked");
+    const retryable = classifyOutcomeReason(reason, outcomeStage);
+    diagnostic("stage", { ...correlation, phase: "failure", elapsedMs: Math.round(performance.now() - started), retryable });
+    if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `reason=${reason}\nretryable=${retryable}\n`);
+    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `\nBlocked: ${reason}\n`);
+    console.error(reason); process.exitCode = 1;
+  }
+}

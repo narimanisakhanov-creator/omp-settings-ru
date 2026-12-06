@@ -4,6 +4,7 @@ import { CATALOG_ASSET, downloadReleaseAsset, loadVerifiedCatalog } from "../mar
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { diagnostic, githubCommandMetadata, githubFailure } from "./diagnostics";
 
 /**
  * Порт GitHub контроллера.
@@ -72,18 +73,22 @@ export interface GithubPort {
   verifyPublishedRelease(tag: string, runId: string, mergeSha: string): Promise<{ kind: "found" } | { kind: "pending" } | { kind: "blocked"; reason: string }>;
 }
 
+
 async function gh(args: readonly string[], timeoutMs: number, token?: string): Promise<{ code: number; stdout: string; stderr: string }> {
   const env = { ...process.env };
   for (const key of Object.keys(env)) if (/TOKEN|SECRET|PASSWORD|API_KEY|AUTHORIZATION|CREDENTIAL/i.test(key)) delete env[key];
   if (token) env.GH_TOKEN = token;
+  const started = performance.now();
+  let timedOut = false;
   const child = Bun.spawn(["gh", ...args], { env, stdout: "pipe", stderr: "pipe" });
-  const timer = setTimeout(() => child.kill(), timeoutMs);
+  const timer = setTimeout(() => { timedOut = true; child.kill(); }, timeoutMs);
   try {
     const [stdout, stderr, code] = await Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
       child.exited,
     ]);
+    diagnostic("github-command", { ...githubCommandMetadata(args), elapsedMs: Math.round(performance.now() - started), exitCode: code, timedOut, ...(code === 0 ? {} : githubFailure(stderr)) });
     return { code, stdout, stderr };
   } finally {
     clearTimeout(timer);
