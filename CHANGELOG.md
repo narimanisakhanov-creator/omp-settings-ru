@@ -1,3 +1,10 @@
+## 0.48.0
+
+OMP 19.4.4 → 19.4.5.
+
+- Новые настройки на русском: 1 — Обновление данных об использовании (`usage.refreshInterval`).
+- Покрытие: 19.4.3 518/518, 19.4.4 518/518, 19.4.5 519/519. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.48.0/upgrade-report.md).
+
 ## 0.47.0
 
 OMP 19.4.3 → 19.4.4.
