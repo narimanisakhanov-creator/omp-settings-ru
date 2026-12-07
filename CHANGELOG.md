@@ -1,3 +1,10 @@
+## 0.50.0
+
+OMP 19.4.6 → 19.4.7.
+
+- Новые настройки на русском: 1 — Режим поиска Exa (`exa.searchMode`).
+- Покрытие: 19.4.5 519/519, 19.4.6 519/519, 19.4.7 520/520. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.50.0/upgrade-report.md).
+
 ## 0.49.0
 
 OMP 19.4.5 → 19.4.6.
