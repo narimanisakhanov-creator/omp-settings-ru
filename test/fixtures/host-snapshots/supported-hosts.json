@@ -3,20 +3,6 @@
   "structuralFallback": "Exact path/sourceHash/platform only; unreviewed versions are not an installed-panel support promise",
   "versions": [
     {
-      "version": "19.4.6",
-      "package": "omp-host-1946",
-      "platforms": [
-        "win32",
-        "darwin",
-        "linux"
-      ],
-      "baselines": {
-        "win32": "4ed5c8af6470c30182495779ea1807b8075bb339a8aecc0c016991e61701eb6c",
-        "darwin": "8bf6353233782e292bf1c3453255ab17d9cb0b2abe739eddf509d16b6bd602be",
-        "linux": "e22ca18a77404b7e71d27d9837096aa5396cbe63081a7b00ca11cd61ecb0f79a"
-      }
-    },
-    {
       "version": "19.4.7",
       "package": "omp-host-1947",
       "platforms": [
@@ -42,6 +28,20 @@
         "win32": "40252b6ca2b7847be9e2f56ded08a2d339628c8fb949ef28d67b29ca67452012",
         "darwin": "dc1ad2e1f648912297941c8ad9c27a7d534a3294c40a3e69b1b93cae7dac1433",
         "linux": "57b4ed7c63a4ad9f4f85f490aab8a904905bcf8ad951d7ddc92ab3466ae6099d"
+      }
+    },
+    {
+      "version": "19.4.9",
+      "package": "omp-host-1949",
+      "platforms": [
+        "win32",
+        "darwin",
+        "linux"
+      ],
+      "baselines": {
+        "win32": "7a1fde54a049d26f1a5624afba6d7808e97010884b4e0c036ff991a53986ab23",
+        "darwin": "8c63259b9d75e82316614b5ce730afeb5bf7c94c979efd8e4468fe89797a4434",
+        "linux": "2ae7bbb8d82e08272b7f2926a9c357d72c533d035282822c9cc6cf369350e12c"
       }
     }
   ],
@@ -688,6 +688,20 @@
         "win32": "ef1807228a0da4e19259782be4e69d94df84945f00810b0a70b82cf42ac8e574",
         "darwin": "5d5231ca1f936e17e0f54c40b9da60ccfa08569c61abcdb1269774d2e640fc91",
         "linux": "576afabee0b6973eb2888d34244145aa65d8658dc7a0ce4a810fb93800da22a5"
+      }
+    },
+    {
+      "version": "19.4.6",
+      "package": "omp-host-1946",
+      "platforms": [
+        "win32",
+        "darwin",
+        "linux"
+      ],
+      "baselines": {
+        "win32": "4ed5c8af6470c30182495779ea1807b8075bb339a8aecc0c016991e61701eb6c",
+        "darwin": "8bf6353233782e292bf1c3453255ab17d9cb0b2abe739eddf509d16b6bd602be",
+        "linux": "e22ca18a77404b7e71d27d9837096aa5396cbe63081a7b00ca11cd61ecb0f79a"
       }
     }
   ],
