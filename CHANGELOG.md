@@ -1,3 +1,10 @@
+## 0.51.0
+
+OMP 19.4.7 → 19.4.8.
+
+- Новые настройки на русском: 1 — Сочетания клавиш для продолжения (`input.continueShortcuts`).
+- Покрытие: 19.4.6 519/519, 19.4.7 520/520, 19.4.8 521/521. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.51.0/upgrade-report.md).
+
 ## 0.50.0
 
 OMP 19.4.6 → 19.4.7.
