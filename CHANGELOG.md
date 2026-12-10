@@ -1,3 +1,10 @@
+## 0.54.0
+
+OMP 19.4.10 → 19.4.11.
+
+- Новые настройки на русском: 1 — Сводки шагов (`display.stepSummaries`).
+- Покрытие: 19.4.9 522/522, 19.4.10 524/524, 19.4.11 525/525. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.54.0/upgrade-report.md).
+
 ## 0.53.0
 
 OMP 19.4.9 → 19.4.10.
