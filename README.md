@@ -10,12 +10,12 @@
   <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest"><img src="https://img.shields.io/github/v/release/narimanisakhanov-creator/omp-settings-ru?label=release&color=ff2a85" alt="Release"></a>
   <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml?query=branch%3Amain"><img src="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml/badge.svg?branch=main" alt="проверка main"></a>
   <!-- omp-badges:start -->
-<img src="https://img.shields.io/badge/OMP-19.4.7--19.4.9-8a2be2" alt="OMP 19.4.7, 19.4.8, 19.4.9">
+<img src="https://img.shields.io/badge/OMP-19.4.8--19.4.10-8a2be2" alt="OMP 19.4.8, 19.4.9, 19.4.10">
 <!-- omp-badges:end -->
 </p>
 
   <!-- omp-coverage:start -->
-<img src="https://img.shields.io/badge/перевод-522%2F522_(100%25)-brightgreen" alt="Покрытие каталога 522/522">
+<img src="https://img.shields.io/badge/перевод-524%2F524_(100%25)-brightgreen" alt="Покрытие каталога 524/524">
 <!-- omp-coverage:end -->
 
 <p>
@@ -128,9 +128,9 @@ omp plugin upgrade omp-settings-ru@omp-settings-ru
 
 | OMP | Windows | Linux | macOS |
 | --- | ---: | ---: | ---: |
-| 19.4.7 | 520/520 | 520/520 | 520/520 |
 | 19.4.8 | 521/521 | 521/521 | 521/521 |
 | 19.4.9 | 522/522 | 522/522 | 522/522 |
+| 19.4.10 | 524/524 | 524/524 | 524/524 |
 
 В ячейках — измеренное покрытие для каждой пары «версия × платформа» (`bun scripts/check-coverage.ts <версия> <платформа>`). Разные числа отражают разные измерения, а не округление.
 Таблица относится к текущей копии репозитория. Совместимость опубликованного пакета определяется тегом его выпуска.

@@ -1,3 +1,12 @@
+## 0.53.0
+
+OMP 19.4.9 → 19.4.10.
+
+- Новые настройки на русском: 6 — Браузер для Browser Relay (`browser.relayBrowser`), Порядок методов компактизации в простое (`compaction.idleMethodOrder`), Целевой бюджет токенов Spotlight (`compaction.spotlightTargetTokens`), Время ожидания предсказания (`composer.predictionTimeoutMs`); ещё 2.
+- Обновлены переводы изменившихся настроек: 5 — Пробуждать сессию в режиме печати при получении результатов заданий (`async.printWake`), Уплотнение в простое (`compaction.idleEnabled`), Порядок методов уплотнения (`compaction.methodOrder`), TTL простоя агента (`task.agentIdleTtlMs`); ещё 1.
+- Больше не доступны в OMP 19.4.10: 4 настройки; исторические переводы сохранены.
+- Покрытие: 19.4.8 521/521, 19.4.9 522/522, 19.4.10 524/524. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.53.0/upgrade-report.md).
+
 ## 0.52.0
 
 OMP 19.4.8 → 19.4.9.
