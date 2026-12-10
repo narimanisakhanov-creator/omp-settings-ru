@@ -13,7 +13,7 @@ test("classifies only typed retry reasons at the permitted stages", () => {
   for (const stage of ["discover", "prepare", "translate", "verify", "publish"] as const) {
     for (const reason of ["registry-http-503", "registry-http-429", "registry-timeout", "github-http-429", "github-http-503", "model-http-503", "model-timeout"]) expect(classifyOutcomeReason(reason, stage)).toBe(true);
     for (const reason of ["trusted-command-failed", "github-command-refused:api", "candidate-content-invalid", "model-http-401", "model-http-404", "model-http-403:detail", "github-http-401", "github-http-403", "github-http-404"]) expect(classifyOutcomeReason(reason, stage)).toBe(false);
-    expect(classifyOutcomeReason("model-http-403", stage)).toBe(stage === "translate");
+    for (const reason of ["model-http-402", "model-http-403"]) expect(classifyOutcomeReason(reason, stage)).toBe(stage === "translate");
     for (const reason of ["companion-package-unavailable", "native-asset-unavailable"]) expect(classifyOutcomeReason(reason, stage)).toBe(stage === "discover");
   }
 });
@@ -34,8 +34,8 @@ test("enforces durable failure budget and manual reset boundary", () => {
   expect(canStartPreparation([blocked(false), { ...blocked(), retryBlocked: true }, blocked()], baseSha, "18.13.4", false)).toBe(false);
 });
 
-test("translation 403 never spends budget but still carries an explicit reset", () => {
-  const legacy = parseOutcome({ ...blocked(false), stage: "translate", reason: "model-http-403" });
+for (const status of [402, 403]) test(`translation ${status} never spends budget but still carries an explicit reset`, () => {
+  const legacy = parseOutcome({ ...blocked(false), stage: "translate", reason: `model-http-${status}` });
   const denial = parseOutcome({ ...legacy, retryable: true });
   expect(canStartPreparation([legacy, denial, legacy, blocked()], baseSha, legacy.candidateVersion, false)).toBe(true);
   expect(canStartPreparation([legacy, blocked(), denial, blocked()], baseSha, legacy.candidateVersion, false)).toBe(false);
@@ -44,8 +44,8 @@ test("translation 403 never spends budget but still carries an explicit reset", 
   expect(canStartPreparation([parseOutcome({ ...legacy, reason: "model-http-401" }), denial], baseSha, legacy.candidateVersion, false)).toBe(false);
 });
 
-test("a 403 checkpoint carries an admitted budget, not a reset or an extra failure", () => {
-  const denial = { ...blocked(), stage: "translate", reason: "model-http-403" };
+for (const status of [402, 403]) test(`a ${status} checkpoint carries an admitted budget, not a reset or an extra failure`, () => {
+  const denial = { ...blocked(), stage: "translate", reason: `model-http-${status}` };
   const checkpoint = parseOutcome({ ...denial, ordinaryFailures: 1 });
   expect(canStartPreparation([checkpoint], baseSha, checkpoint.candidateVersion, false)).toBe(true);
   expect(canStartPreparation([checkpoint, blocked()], baseSha, checkpoint.candidateVersion, false)).toBe(false);

@@ -26,17 +26,18 @@ function translationAccessDenial(
   const job = translations[0];
   if (translations.length !== 1 || !job || job.run_id !== run.id || job.run_attempt !== run.run_attempt || job.head_sha !== baseSha || job.status !== "completed" || job.conclusion !== "failure" || !Array.isArray(job.steps)) return;
   // Keep the exact name in sync with the conditional step in upstream-watch.yml.
-  const prefix = "Record translate model-http-403 ";
-  const markers = job.steps.map(asRecord).filter(step => typeof step?.name === "string" && step.name.startsWith(prefix));
+  const prefix = "Record translate model-http-";
+  const markers = job.steps.map(asRecord).filter(step => typeof step?.name === "string" && /^Record translate model-http-40[23] /.test(step.name));
   const marker = markers[0];
   if (markers.length !== 1 || marker?.status !== "completed" || marker.conclusion !== "success") return;
-  const name = `${prefix}${candidateVersion} attempt=${run.run_attempt} retry_blocked=`;
+  const reason = String(marker.name).slice("Record translate ".length, prefix.length + 3);
+  const name = `Record translate ${reason} ${candidateVersion} attempt=${run.run_attempt} retry_blocked=`;
   const match = /^(false|true)(?: ordinary_failures=([01]))?$/.exec(String(marker.name).slice(name.length));
   if (!String(marker.name).startsWith(name) || !match) return;
   const retryBlocked = match[1] === "true";
   const ordinaryFailures = match[2] === "0" ? 0 : match[2] === "1" ? 1 : undefined;
   if (retryBlocked && (run.event !== "workflow_dispatch" || ordinaryFailures === 1)) return;
-  return parseOutcome({ schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: "model-http-403", retryable: true, ...(retryBlocked ? { retryBlocked: true } : {}), ...(ordinaryFailures !== undefined ? { ordinaryFailures } : {}) });
+  return parseOutcome({ schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason, retryable: true, ...(retryBlocked ? { retryBlocked: true } : {}), ...(ordinaryFailures !== undefined ? { ordinaryFailures } : {}) });
 }
 export function maintenanceBody(identity: MaintenanceIdentity): string {
   const { schemaVersion, repository, upstreamVersion, releaseVersion, baseSha, headSha, runId, runAttempt, artifactId, manifestSha256 } = identity;

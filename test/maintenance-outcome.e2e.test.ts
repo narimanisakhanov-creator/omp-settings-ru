@@ -30,7 +30,7 @@ function outcomeZip(value: unknown): Uint8Array {
 }
 const markerName = (attempt: number, reset = false) => `Record translate model-http-403 ${candidateVersion} attempt=${attempt} retry_blocked=${reset}`;
 interface Cycle { readonly id: number; readonly attempt?: number; readonly activeAttempt?: number; readonly expired?: boolean; readonly missing?: boolean; readonly selected?: boolean; readonly reason?: string; readonly retryable?: boolean; readonly foreign?: boolean; readonly extraArtifacts?: number; readonly value?: unknown; readonly path?: string; readonly artifactRunId?: number; readonly artifactAttempt?: number; readonly retryBlocked?: true; readonly httpStatus?: number; readonly selectionUploadFailed?: boolean }
-type MarkerCycle = Cycle & { event?: string; marker?: { name?: string; reset?: boolean; step?: Record<string, unknown>; job?: Record<string, unknown>; duplicate?: boolean }; runConclusion?: string; expiredAt?: string; attemptValues?: readonly unknown[]; attemptStarts?: readonly string[] };
+type MarkerCycle = Cycle & { event?: string; marker?: { name?: string; status?: 402 | 403; reset?: boolean; step?: Record<string, unknown>; job?: Record<string, unknown>; duplicate?: boolean }; runConclusion?: string; expiredAt?: string; attemptValues?: readonly unknown[]; attemptStarts?: readonly string[] };
 async function transport(cycles: readonly MarkerCycle[], base = baseSha, totalCount = cycles.length) {
   const root = await mkdtemp(join(tmpdir(), "outcome-http-")); cleanup.push(() => rm(root, { recursive: true, force: true }));
   const requests: string[] = [];
@@ -50,7 +50,7 @@ async function transport(cycles: readonly MarkerCycle[], base = baseSha, totalCo
     if (jobs) {
       const cycle = cycles.find(item => item.id === Number(jobs[1]));
       const attempt = Number(jobs[2]); const marker = cycle?.marker;
-      const step = { name: marker?.name ?? markerName(attempt, marker?.reset), status: "completed", conclusion: "success", ...marker?.step };
+      const step = { name: marker?.name ?? markerName(attempt, marker?.reset).replace("403", String(marker?.status ?? 403)), status: "completed", conclusion: "success", ...marker?.step };
       return Response.json({ jobs: [
         { name: "prepare", conclusion: marker ? "success" : "skipped" },
         { name: "discover", steps: cycle?.selectionUploadFailed ? [{ name: `Record selected candidate ${candidateVersion}`, conclusion: "failure" }] : [] },
@@ -97,22 +97,22 @@ for (const kind of ["missing", "expired", "foreign", "wrong-content"] as const) 
   await expect(fixture.github.readOutcomes(baseSha, candidateVersion)).rejects.toThrow(kind === "missing" || kind === "expired" ? "maintenance-outcome-unavailable" : "maintenance-outcome-origin-invalid");
 });
 
-test("a fresh 403 outcome and legacy nonretryable 403 do not stop preparation", async () => {
-  const denial = { schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: "model-http-403" };
+for (const status of [402, 403]) test(`a fresh ${status} outcome and legacy nonretryable ${status} do not stop preparation`, async () => {
+  const denial = { schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: `model-http-${status}` };
   const fixture = await transport([{ id: 120, value: { ...denial, retryable: false } }, { id: 121, attempt: 2, value: { ...denial, retryable: true } }]);
   const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
   expect(history.map(outcome => outcome.retryable)).toEqual([false, true, true]);
   expect(canStartPreparation(history, baseSha, candidateVersion, false)).toBe(true);
 });
 
-test("exact same-attempt markers recover missing and expired outcomes, with or without selection artifacts", async () => {
+for (const status of [402, 403] as const) test(`exact same-attempt ${status} markers recover missing and expired outcomes, with or without selection artifacts`, async () => {
   const fixture = await transport([
-    { id: 122, missing: true, selected: false, event: "schedule", marker: {} },
-    { id: 123, expired: true, marker: {} },
-    { id: 124, attempt: 2, expiredAt: "2020-01-01T00:00:00Z", selected: false, marker: {} },
+    { id: 122, missing: true, selected: false, event: "schedule", marker: { status } },
+    { id: 123, expired: true, marker: { status } },
+    { id: 124, attempt: 2, expiredAt: "2020-01-01T00:00:00Z", selected: false, marker: { status } },
   ]);
   const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
-  expect(history).toEqual(Array.from({ length: 4 }, () => ({ schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: "model-http-403", retryable: true })));
+  expect(history).toEqual(Array.from({ length: 4 }, () => ({ schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: `model-http-${status}`, retryable: true })));
   expect(canStartPreparation(history, baseSha, candidateVersion, false)).toBe(true);
   expect(fixture.requests.some(path => path.endsWith("/zip"))).toBe(false);
 });
@@ -184,6 +184,8 @@ for (const patch of [
   { marker: { name: `${markerName(1)} extra` } },
   { marker: { name: `${markerName(1)} ordinary_failures=0\n` } },
   { marker: { name: `${markerName(1)} ordinary_failures=2` } },
+  { marker: { name: markerName(1).replace("403", "401") } },
+  { marker: { name: markerName(1).replace("403", "402:detail") } },
   { marker: { name: `${markerName(1).replace(candidateVersion, "18.13.5")} ordinary_failures=0` } },
   { marker: { name: `${markerName(1, true)} ordinary_failures=1` } },
   { marker: { step: { status: "in_progress" } } },
@@ -336,14 +338,15 @@ test("actual secret-free writer consumes CLI outputs and preserves cancellation 
   }
 });
 
-test("the outcome writer persists same-attempt discovery debt and does not reuse earlier admission on reruns", async () => {
+for (const status of [402, 403]) test(`the outcome writer persists same-attempt discovery debt for ${status} and does not reuse earlier admission on reruns`, async () => {
   const root = await mkdtemp(join(tmpdir(), "outcome-checkpoint-")); cleanup.push(() => rm(root, { recursive: true, force: true }));
   for (const [attempt, reset, debt] of [["1", "false", "1"], ["2", "false", "1"], ["1", "true", "0"], ["2", "true", "0"]] as const) {
-    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../scripts/maintenance/outcome.ts")], { cwd: root, env: { PATH: process.env.PATH, GITHUB_RUN_ATTEMPT: attempt, GITHUB_EVENT_NAME: "workflow_dispatch", RETRY_BLOCKED: reset, OUTCOME_NEEDS: JSON.stringify({ discover: { result: "success", outputs: { base: baseSha, version: candidateVersion, mode: "prepare", ordinary_failures: debt, admission_attempt: "1" } }, translate: { result: "failure", outputs: { reason: "model-http-403", retryable: "true" } } }) }, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../scripts/maintenance/outcome.ts")], { cwd: root, env: { PATH: process.env.PATH, GITHUB_RUN_ATTEMPT: attempt, GITHUB_EVENT_NAME: "workflow_dispatch", RETRY_BLOCKED: reset, OUTCOME_NEEDS: JSON.stringify({ discover: { result: "success", outputs: { base: baseSha, version: candidateVersion, mode: "prepare", ordinary_failures: debt, admission_attempt: "1" } }, translate: { result: "failure", outputs: { reason: `model-http-${status}`, retryable: "true" } } }) }, stdout: "pipe", stderr: "pipe" });
     const stderr = await new Response(child.stderr).text();
     expect(await child.exited, stderr).toBe(0);
     const outcome = await Bun.file(join(root, "maintenance-outcome.json")).json();
-    expect(outcome.reason).toBe("model-http-403");
+    expect(outcome.reason).toBe(`model-http-${status}`);
+    expect(outcome.retryable).toBe(true);
     expect(outcome.ordinaryFailures).toBe(attempt === "1" ? Number(debt) : undefined);
     expect(outcome.retryBlocked).toBe(attempt === "1" && reset === "true" ? true : undefined);
   }
@@ -355,6 +358,8 @@ test("actual outcome writer keeps discovery prerequisites retryable but rejects 
   for (const [stage, reason, retryable] of [
     ["discover", "native-asset-unavailable", true],
     ["discover", "companion-package-unavailable", true],
+    ["translate", "model-http-402", true],
+    ["verify", "model-http-402", false],
     ["translate", "model-http-403", true],
     ["translate", "model-http-401", false],
     ["verify", "model-http-403", false],

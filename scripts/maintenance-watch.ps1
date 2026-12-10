@@ -610,6 +610,11 @@ function Get-DurableBlock {
         # Only a code travels out of the artifact: the same alphabet the log writer keeps.
         $reason = [string](Get-PropertyValue $outcome 'reason')
         if ($reason -notmatch '^[A-Za-z0-9:._/-]{1,300}$') { return }
+        # Hosted discovery already treats these older access denials as retryable.
+        if ((Get-PropertyValue $outcome 'schemaVersion') -eq 1 -and
+            [string](Get-PropertyValue $outcome 'baseSha') -ceq $BaseSha -and
+            [string](Get-PropertyValue $outcome 'stage') -ceq 'translate' -and
+            $reason -cin @('model-http-402', 'model-http-403')) { return }
         return ('outcome-blocked:' + $reason)
     }
     finally {
