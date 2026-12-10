@@ -26,7 +26,7 @@ export function sanitizeOutcomeReason(reason: string): string {
   return /^[A-Za-z0-9:._/-]{1,300}$/.test(reason) ? reason : "maintenance-action-blocked";
 }
 function isTranslationAccessDenial(reason: string, stage: OutcomeStage): boolean {
-  return stage === "translate" && reason === "model-http-403";
+  return stage === "translate" && (reason === "model-http-402" || reason === "model-http-403");
 }
 export function classifyOutcomeReason(reason: string, stage: OutcomeStage): boolean {
   return isTranslationAccessDenial(reason, stage) || TRANSPORT.test(reason) || (stage === "discover" && ["companion-package-unavailable", "native-asset-unavailable"].includes(reason));

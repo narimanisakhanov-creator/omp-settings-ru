@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Server } from "bun";
+import { classifyOutcomeReason, outcomeFromJobs } from "../scripts/maintenance/outcome";
 
 /**
  * Domain and end-to-end proof for the local maintenance watcher.
@@ -854,6 +855,29 @@ describe("watcher domain decisions", () => {
     const result = await tick(space);
     expect(result.decision).toBe("dispatched");
     expect(result.payload.reason).toBe("support-window-mismatch");
+    expect(await dispatches(space)).toHaveLength(1);
+  });
+
+  for (const legacy of [false, true]) it(`retries a ${legacy ? "legacy" : "recorded"} HTTP 402 on the next eligible tick`, async () => {
+    const space = await workspace(`balance-retry-${legacy}`, false);
+    const reason = "model-http-402";
+    const outcome = outcomeFromJobs({
+      baseSha: BASE,
+      candidateVersion: "18.13.4",
+      mode: "prepare",
+      ordinaryFailures: 0,
+      discover: { result: "success" },
+      translate: { result: "failure", reason, retryable: String(classifyOutcomeReason(reason, "translate")) },
+    });
+    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
+    await writeScenario(space, {
+      api: healthyApi({
+        [RUNS_PATH]: { body: { total_count: 1, workflow_runs: [completedRunOnBase(40935638545, hoursAgo(3))] } },
+      }),
+      outcome: { artifact: true, content: JSON.stringify(legacy ? { ...outcome, retryable: false, ordinaryFailures: undefined } : outcome) },
+    });
+    const result = await tick(space);
+    expect(result.decision).toBe("dispatched");
     expect(await dispatches(space)).toHaveLength(1);
   });
 

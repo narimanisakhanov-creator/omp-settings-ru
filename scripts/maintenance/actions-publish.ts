@@ -43,7 +43,15 @@ export async function publishCandidate(checkout: string, root: string, github: H
     diagnostic("publish-candidate", { stage: "push-head" });
     await github.push(checkout, candidate.headSha!, branch);
   }
-  if (await github.checks.remoteBranchHead(branch) !== candidate.headSha) throw new Error("candidate-push-not-observed");
+  let observed = await github.checks.remoteBranchHead(branch);
+  if (!remote) {
+    for (const delay of [500, 1000, 2000]) {
+      if (observed) break;
+      await Bun.sleep(delay);
+      observed = await github.checks.remoteBranchHead(branch);
+    }
+  }
+  if (observed !== candidate.headSha) throw new Error("candidate-push-not-observed");
   diagnostic("publish-candidate", { stage: "create-pr" });
   const created = asRecord(await github.api(`repos/${candidate.repository}/pulls`, { head: branch, base: "main", title: `Поддержка OMP ${candidate.upstreamVersion}`, body: maintenanceBody(identity), draft: true }));
   if (!created || typeof created.number !== "number" || asRecord(created.head)?.sha !== candidate.headSha || asRecord(created.base)?.sha !== candidate.baseSha) throw new Error("candidate-pr-not-observed");

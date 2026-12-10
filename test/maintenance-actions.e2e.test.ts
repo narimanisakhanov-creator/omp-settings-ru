@@ -8,9 +8,10 @@ import { HostedGitHub, parseMaintenanceBlock, maintenanceBody, validateOrigin } 
 import { compareVersions, validatePolicy } from "../scripts/maintenance/policy";
 import { parseStrictJSON } from "../scripts/maintenance/json";
 import rawPolicy from "../maintenance.config.json";
-import { finalizeCandidate } from "../scripts/maintenance/actions-publish";
+import { finalizeCandidate, publishCandidate } from "../scripts/maintenance/actions-publish";
 import { snapshotValue } from "../scripts/maintenance/snapshots";
 import { validatePublishedCandidate, verifyCommittedArtifacts } from "../scripts/maintenance/actions-candidate";
+import * as candidateValidation from "../scripts/maintenance/actions-candidate";
 import { verifyCandidate } from "../scripts/maintenance/actions-verify";
 import { trustedReleaseDocuments, verifyReleaseDocuments } from "../scripts/maintenance/release-documents";
 import { SUPPORTED_HOSTS } from "../scripts/maintenance/paths";
@@ -388,6 +389,49 @@ test("candidate proof carries README, CHANGELOG and report as the exact commit d
   await writeFile(join(artifact, "proof.json"), JSON.stringify({ baseSha, upstreamVersion: UPSTREAM, releaseVersion: "0.6.0", semanticReview: "disabled", nativeSmoke: "passed", catalogSha256: digest("src/translations/ru-catalog.json"), manifestSha256: digest("src/translations/variant-review.json"), semantic: evidence }, null, 2) + "\n");
   await writeBundleManifest(artifact, { ...candidate, headSha });
   const published = await validatePublishedCandidate(repo, artifact, policy, fixture.registry); expect(published.headSha).toBe(headSha);
+  // Publication must tolerate a briefly invisible ref without repeating the push or weakening guards.
+  const bare = join(root, "origin.git"); git(root, "init", "--bare", bare); git(repo, "remote", "add", "origin", bare);
+  const previousId = process.env.GITHUB_RUN_ID, previousAttempt = process.env.GITHUB_RUN_ATTEMPT;
+  process.env.GITHUB_RUN_ID = "123"; process.env.GITHUB_RUN_ATTEMPT = "2";
+  spyOn(candidateValidation, "validatePublishedCandidate").mockResolvedValue(published);
+  try {
+    for (const scenario of ["delayed", "foreign", "missing", "read-error", "already-present"] as const) {
+      git(bare, "update-ref", "-d", `refs/heads/upgrade/omp-${UPSTREAM}`);
+      if (scenario === "already-present") git(repo, "push", "origin", `${headSha}:refs/heads/upgrade/omp-${UPSTREAM}`);
+      let reads = 0, pushes = 0, created = 0;
+      const github = {
+        policy,
+        origin: async () => {},
+        ownedPulls: async () => [],
+        checks: {
+          mainSha: async () => baseSha,
+          remoteBranchHead: async () => {
+            reads++;
+            if (scenario === "already-present") return headSha;
+            if (reads === 1) return undefined;
+            if (scenario === "foreign") return baseSha;
+            if (scenario === "read-error") throw new Error("read-failed");
+            if (scenario === "missing" || reads < 4) return undefined;
+            return git(bare, "rev-parse", `refs/heads/upgrade/omp-${UPSTREAM}`);
+          },
+          markReady: async () => {},
+        },
+        push: async (_checkout: string, sha: string, branch: string) => { pushes++; git(repo, "push", "origin", `${sha}:refs/heads/${branch}`); },
+        api: async () => { created++; return { number: 1, head: { sha: headSha }, base: { sha: baseSha } }; },
+      } as unknown as HostedGitHub;
+      if (scenario === "delayed" || scenario === "already-present") await publishCandidate(repo, artifact, github, "42");
+      else await expect(publishCandidate(repo, artifact, github, "42")).rejects.toThrow(scenario === "read-error" ? "read-failed" : "candidate-push-not-observed");
+      expect(pushes).toBe(scenario === "already-present" ? 0 : 1);
+      expect(created).toBe(scenario === "delayed" || scenario === "already-present" ? 1 : 0);
+      if (scenario === "foreign" || scenario === "read-error") expect(reads).toBe(2);
+      if (scenario === "delayed") expect(reads).toBe(4);
+      if (scenario === "missing") expect(reads).toBeGreaterThan(2);
+    }
+  } finally {
+    mock.restore();
+    if (previousId === undefined) delete process.env.GITHUB_RUN_ID; else process.env.GITHUB_RUN_ID = previousId;
+    if (previousAttempt === undefined) delete process.env.GITHUB_RUN_ATTEMPT; else process.env.GITHUB_RUN_ATTEMPT = previousAttempt;
+  }
   const proof = await Bun.file(join(artifact, "proof.json")).json(); expect(proof.semantic.changedPaths).toEqual(committed);
   await writeFile(join(artifact, "proof.json"), JSON.stringify({ ...proof, semantic: { ...proof.semantic, changedPaths: committed.filter(path => path !== "README.md") } }, null, 2) + "\n"); await writeBundleManifest(artifact, { ...candidate, headSha });
   await expect(validatePublishedCandidate(repo, artifact, policy, fixture.registry)).rejects.toThrow("candidate-verification-paths-mismatch");
