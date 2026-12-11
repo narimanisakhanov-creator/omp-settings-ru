@@ -1,3 +1,10 @@
+## 0.56.0
+
+OMP 19.5.0 → 19.5.1.
+
+- Обновлены переводы изменившихся настроек: 2 — Браузер (`browser.enabled`), Максимум одновременных запросов (`providers.maxInFlightRequests`).
+- Покрытие: 19.4.11 525/525, 19.5.0 526/526, 19.5.1 526/526. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.56.0/upgrade-report.md).
+
 ## 0.55.0
 
 OMP 19.4.11 → 19.5.0.

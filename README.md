@@ -10,7 +10,7 @@
   <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest"><img src="https://img.shields.io/github/v/release/narimanisakhanov-creator/omp-settings-ru?label=release&color=ff2a85" alt="Release"></a>
   <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml?query=branch%3Amain"><img src="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml/badge.svg?branch=main" alt="проверка main"></a>
   <!-- omp-badges:start -->
-<img src="https://img.shields.io/badge/OMP-19.4.10--19.5.0-8a2be2" alt="OMP 19.4.10, 19.4.11, 19.5.0">
+<img src="https://img.shields.io/badge/OMP-19.4.11--19.5.1-8a2be2" alt="OMP 19.4.11, 19.5.0, 19.5.1">
 <!-- omp-badges:end -->
 </p>
 
@@ -128,9 +128,9 @@ omp plugin upgrade omp-settings-ru@omp-settings-ru
 
 | OMP | Windows | Linux | macOS |
 | --- | ---: | ---: | ---: |
-| 19.4.10 | 524/524 | 524/524 | 524/524 |
 | 19.4.11 | 525/525 | 525/525 | 525/525 |
 | 19.5.0 | 526/526 | 526/526 | 526/526 |
+| 19.5.1 | 526/526 | 526/526 | 526/526 |
 
 В ячейках — измеренное покрытие для каждой пары «версия × платформа» (`bun scripts/check-coverage.ts <версия> <платформа>`). Разные числа отражают разные измерения, а не округление.
 Таблица относится к текущей копии репозитория. Совместимость опубликованного пакета определяется тегом его выпуска.
