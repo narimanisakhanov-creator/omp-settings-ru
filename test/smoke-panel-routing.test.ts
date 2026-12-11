@@ -162,7 +162,7 @@ async function isolatedWorker(root: string, fixture: { alias: string; version: s
   }
   await cp(join(projectRoot, "src"), join(scratch, "src"), { recursive: true });
   await mkdir(join(scratch, "scripts"));
-  for (const name of ["smoke-panel-worker.ts", "panel-search.ts", "panel-host-routing.ts"]) {
+  for (const name of ["smoke-panel-worker.ts", "panel-search.ts"]) {
     await copyFile(join(projectRoot, "scripts", name), join(scratch, "scripts", name));
   }
   return join(scratch, "scripts", "smoke-panel-worker.ts");

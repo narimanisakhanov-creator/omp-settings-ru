@@ -21,6 +21,8 @@ import { computeSourceHash } from "../src/source";
 import { ensureCheckRun } from "../scripts/maintenance/check-recovery";
 import { recoveryFixture } from "./maintenance-actions-fixture";
 import { FIXTURE_PLATFORMS, fixtureGit, semanticRuntimeFixture } from "./maintenance-runtime-fixture";
+import { runVerificationCheck } from "../scripts/maintenance/actions-verify";
+import { outcomeFromJobs } from "../scripts/maintenance/outcome";
 
 const temporary: string[] = [];
 afterEach(async () => { await Promise.all(temporary.splice(0).map(path => rm(path, { recursive: true, force: true }))); });
@@ -72,6 +74,31 @@ test("prepare CLI keeps failures private and preserves primary failure when clea
       fixtureGit(root, ["worktree", "remove", "--force", worktree]);
     }
   }
+}, 30000);
+
+test("verification preserves the failed assertion without putting subprocess output in the outcome", async () => {
+  const root = await directory();
+  await writeFile(join(root, "package.json"), JSON.stringify({ scripts: { check: "bun test next.test.ts fail.test.ts" } }));
+  await writeFile(join(root, "fail.test.ts"), `import { test } from "bun:test";\ntest("panel smoke completes for the installed root host", () => { throw new Error("expected panel marker\\n" + Array.from({ length: 30 }, (_, i) => "trace line " + i).join("\\n")); });\nfor (let i = 0; i < 30; i++) test.skip("installer case " + i, () => {});`);
+  // Run a second pair without code frames between the first failure and the next error.
+  await writeFile(join(root, "next.test.ts"), `import { test } from "bun:test";\nError.stackTraceLimit = 0;\ntest("first adjacent failure", () => { throw new Error("first adjacent marker"); });\ntest("second adjacent failure", () => { throw new Error("second adjacent marker\\n" + Array.from({ length: 30 }, (_, i) => "second trace line " + i).join("\\n")); });`);
+  const logs: string[] = [];
+  const logger = spyOn(console, "error").mockImplementation((...args) => { logs.push(args.join(" ")); });
+  let reason = "";
+  try { await runVerificationCheck(root, 30000, {}); } catch (error) { reason = (error as Error).message; } finally { logger.mockRestore(); }
+  expect(reason).toBe("verify-build-smoke-failed");
+  const log = logs.join("\n");
+  expect(log).toContain("expected panel marker");
+  expect(log).toContain("panel smoke completes for the installed root host");
+  expect(log).toContain("first adjacent marker");
+  expect(log).toContain("second adjacent marker");
+  expect(log).toContain("second adjacent failure");
+  expect(log.length).toBeLessThan(10000);
+  expect(log).not.toMatch(/^::warning::/m);
+  const outcome = outcomeFromJobs({ baseSha: "a".repeat(40), candidateVersion: "18.9.0", mode: "prepare", discover: { result: "success" }, verify: { result: "failure", reason, retryable: "false" } });
+  expect(outcome).toMatchObject({ stage: "verify", outcome: "blocked", reason: "verify-build-smoke-failed", retryable: false });
+  expect(JSON.stringify(outcome)).not.toContain("panel");
+  expect(JSON.stringify(outcome)).not.toContain("skip");
 }, 30000);
 
 describe("hosted artifact boundary", () => {

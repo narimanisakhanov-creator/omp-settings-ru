@@ -15,17 +15,18 @@ import { getHostMetadata } from "../src/host-adapter";
 import { LanguageController } from "../src/language-controller";
 import { ru } from "../src/translations/ru";
 import { GLYPH_PRESETS, RU_ENUM_QUERY, RU_ENUM_SETTLED, RU_SEARCH_QUERY, RU_SEARCH_SETTLED, glyphKeyAway, glyphPreset, glyphTarget, searchToggle } from "./panel-search";
-import { panelHostRoute } from "./panel-host-routing";
 
 // Host generations have incompatible modules; aliases provide types only, never runtime state.
 const root = "@oh-my-pi/pi-coding-agent";
 const tui = "@oh-my-pi/pi-tui";
 const hostVersion = (await getHostMetadata()).version;
+// The host's wildcard export maps to .ts, but its modern settings window ships as .tsx.
+const modernWindow = new URL("../ui/overlays/settings/settings.tsx", import.meta.resolve(`${root}/config/settings`));
 let panel: () => Pick<LegacySelector.SettingsSelectorComponent, "handleInput" | "render">;
 let initThemeSync: typeof LegacyTheme.initThemeSync;
 let createSettingsHost: typeof LegacyHost.createSettingsHost | typeof ModernHost.createSettingsHost;
 let disposePanel: (() => void) | undefined;
-if (panelHostRoute(hostVersion) === "modern") {
+if (await Bun.file(modernWindow).exists()) {
   const [settingsModule, hostModule, pluginsModule, themeModule, terminalModule, runtimeModule, windowModule]: [
     typeof ModernSettings, typeof ModernHost, typeof ModernPlugins, typeof ModernTheme,
     typeof ModernTerminal, typeof ModernRuntime, typeof ModernWindow,
@@ -33,8 +34,7 @@ if (panelHostRoute(hostVersion) === "modern") {
     import(`${root}/config/settings`), import(`${root}/config/settings-ui`),
     import(`${root}/extensibility/plugins/settings-host`), import(`${root}/ui/theme/service`),
     import(`${tui}/testing/terminal`), import(`${tui}/theme/runtime`),
-    // The host's wildcard export maps to .ts, but this file is shipped as .tsx.
-    import(new URL("../ui/overlays/settings/settings.tsx", import.meta.resolve(`${root}/config/settings`)).href),
+    import(modernWindow.href),
   ]);
   await settingsModule.Settings.init({ inMemory: true, cwd: process.cwd(), configFiles: [] });
   createSettingsHost = hostModule.createSettingsHost;
@@ -65,7 +65,7 @@ if (panelHostRoute(hostVersion) === "modern") {
       render: () => terminal.screen(),
     };
   };
-} else {
+} else if (await Bun.file(new URL("./overlays/settings-selector.ts", import.meta.resolve(tui))).exists()) {
   const [settingsModule, hostModule, pluginsModule, selectorModule, themeModule]: [
     typeof LegacySettings, typeof LegacyHost, typeof LegacyPlugins, typeof LegacySelector, typeof LegacyTheme,
   ] = await Promise.all([
@@ -80,6 +80,8 @@ if (panelHostRoute(hostVersion) === "modern") {
     settings: hostModule.createSettingsHost(), plugins: pluginsModule.createPluginSettingsHost(process.cwd()),
     availableThinkingLevels: [], thinkingLevel: undefined, availableThemes: [], providers: [],
   }, { onChange: () => {}, onCancel: () => {} });
+} else {
+  throw new Error(`No native settings panel found for OMP ${hostVersion}: expected SettingsWindow or SettingsSelectorComponent`);
 }
 let scenarioFailed = false;
 try {

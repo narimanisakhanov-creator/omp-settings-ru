@@ -11,7 +11,58 @@ import { changedEntries, planPaths, intendedTree, commitApproved } from "./tree"
 import { CATALOG_PATH } from "./catalog";
 import { selectFixedHostAsset, verifyFixedHostBytes } from "../ci/prepare-host";
 import { expectedLock } from "./measurement-environment";
+import { secretFreeEnvironment } from "./actions-github";
 import { diagnostic } from "./diagnostics";
+
+// Keep nearby test output, not Bun's often much longer list of skipped tests.
+async function checkDiagnostic(stream: ReadableStream<Uint8Array>): Promise<string> {
+  const decoder = new TextDecoder();
+  let pending = "";
+  let recent: string[] = [];
+  let errorHead: string[] = [];
+  const selected: string[] = [];
+  let size = 0;
+  const add = (line: string) => {
+    if (size >= 6000) return;
+    const safe = JSON.stringify(line.slice(0, 300)).slice(1, -1).replace(/[\u007f-\u009f\u2028\u2029]/g, char => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).slice(0, 6000 - size);
+    selected.push(safe); size += safe.length + 3;
+  };
+  const accept = (line: string) => {
+    if (/\(skip\)/.test(line)) return;
+    if (/\(fail\)/.test(line)) {
+      for (const first of errorHead) add(first);
+      add(line);
+      for (const previous of recent) add(previous);
+      errorHead = []; recent = [];
+    } else {
+      if (!errorHead.length && /(?:^|\s)(?:error:|(?:\w*Error|AssertionError):)/i.test(line)) errorHead.push(line);
+      else if (errorHead.length > 0 && errorHead.length < 4) errorHead.push(line);
+      recent.push(line);
+      if (recent.length > 8) recent.shift();
+    }
+  };
+  for await (const bytes of stream) {
+    const parts = (pending + decoder.decode(bytes, { stream: true })).split("\n");
+    pending = parts.pop()!.slice(0, 500);
+    for (const line of parts) accept(line.slice(0, 500));
+  }
+  pending += decoder.decode();
+  if (pending) accept(pending);
+  if (!selected.length) { for (const line of errorHead) add(line); for (const line of recent) add(line); }
+  return selected.map(line => `| ${line}`).join("\n");
+}
+
+export async function runVerificationCheck(worktree: string, timeout: number, environment: Record<string, string | undefined>): Promise<void> {
+  const child = Bun.spawn(["bun", "run", "check"], { cwd: worktree, env: { ...secretFreeEnvironment(), ...environment }, stdout: "pipe", stderr: "pipe" });
+  const timer = setTimeout(() => child.kill(), timeout);
+  try {
+    const [stdout, stderr, code] = await Promise.all([checkDiagnostic(child.stdout), checkDiagnostic(child.stderr), child.exited]);
+    if (code !== 0) {
+      console.error(`verify-build-smoke-failed\n${[stderr, stdout].filter(Boolean).join("\n")}`);
+      throw new Error("verify-build-smoke-failed");
+    }
+  } finally { clearTimeout(timer); }
+}
 
 /** Изменения рабочего дерева против политики: посторонний путь блокирует кандидата, а не игнорируется. */
 function policyPaths(worktree: string, policy: ControllerPolicy, candidate: Candidate): readonly string[] {
@@ -83,7 +134,7 @@ export async function verifyCandidate(checkout: string, root: string, policy: Co
     const executable = join(nativeRoot, process.platform === "win32" ? "omp.exe" : "omp");
     await writeFile(executable, bytes, { flag: "wx", mode: 0o700 });
     step("build-smoke");
-    await runTrusted(worktree, ["bun", "run", "check"], policy.deadlinesMs.verification, { OMP_UPDATER_EXECUTABLE: executable, OMP_UPDATER_HOST_VERSION: candidate.upstreamVersion });
+    await runVerificationCheck(worktree, policy.deadlinesMs.verification, { OMP_UPDATER_EXECUTABLE: executable, OMP_UPDATER_HOST_VERSION: candidate.upstreamVersion });
     step("commit-proof");
     const tree = intendedTree(worktree, candidate.baseSha, finalPaths);
     const headSha = commitApproved(worktree, finalPaths, `chore: support OMP ${candidate.upstreamVersion}`, candidate.baseSha, tree);
