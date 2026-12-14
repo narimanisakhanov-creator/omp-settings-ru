@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import type { ControllerPolicy } from "./contracts";
 import { GitHub } from "./github";
 import { asRecord, parseStrictJSON } from "./json";
-import { outcomeArtifactName, parseOutcome, type MaintenanceOutcome } from "./outcome";
+import { isTranslationAccessDenial, outcomeArtifactName, parseOutcome, type MaintenanceOutcome } from "./outcome";
 import { parseCandidate, validateBundle, type Candidate } from "./actions-bundle";
 import { diagnostic, githubCommandMetadata, githubFailure, githubStreamFailure } from "./diagnostics";
 export interface MaintenanceIdentity {
@@ -17,6 +17,10 @@ const begin = "<!-- omp-maintenance:v1 -->";
 const end = "<!-- /omp-maintenance -->";
 const markers = /<!-- (?:omp-maintenance:v1|\/omp-maintenance) -->/gi;
 
+// Timing comes only from the verified GitHub attempt, never from artifact JSON.
+export type ObservedOutcome = MaintenanceOutcome & { readonly retryAfter?: number };
+const TRANSLATION_ACCESS_DELAY_MS = 6 * 60 * 60 * 1000;
+
 /** A successful, conditional step in the failed translate job survives outcome artifact expiry. */
 function translationAccessDenial(
   run: Record<string, unknown>, jobs: readonly Record<string, unknown>[], baseSha: string, candidateVersion: string,
@@ -27,7 +31,8 @@ function translationAccessDenial(
   if (translations.length !== 1 || !job || job.run_id !== run.id || job.run_attempt !== run.run_attempt || job.head_sha !== baseSha || job.status !== "completed" || job.conclusion !== "failure" || !Array.isArray(job.steps)) return;
   // Keep the exact name in sync with the conditional step in upstream-watch.yml.
   const prefix = "Record translate model-http-";
-  const markers = job.steps.map(asRecord).filter(step => typeof step?.name === "string" && /^Record translate model-http-40[23] /.test(step.name));
+  // Actions lists both conditional steps; exactly one must have executed successfully.
+  const markers = job.steps.map(asRecord).filter(step => typeof step?.name === "string" && step.conclusion !== "skipped" && /^Record translate model-http-40[23] /.test(step.name));
   const marker = markers[0];
   if (markers.length !== 1 || marker?.status !== "completed" || marker.conclusion !== "success") return;
   const reason = String(marker.name).slice("Record translate ".length, prefix.length + 3);
@@ -153,10 +158,10 @@ export class HostedGitHub {
     }
     return false;
   }
-  async readOutcomes(baseSha: string, candidateVersion: string): Promise<readonly MaintenanceOutcome[]> {
+  async readOutcomes(baseSha: string, candidateVersion: string): Promise<readonly ObservedOutcome[]> {
     const root = `repos/${this.policy.repository}`;
     const runs = this.outcomeRuns(`${root}/actions/workflows/upstream-watch.yml/runs?branch=main&head_sha=${baseSha}`);
-    const outcomes: MaintenanceOutcome[] = [];
+    const outcomes: ObservedOutcome[] = [];
     const validRun = (run: Record<string, unknown>, id: number, attempt: number) => run.id === id && run.run_attempt === attempt && run.path === ".github/workflows/upstream-watch.yml" && run.head_branch === "main" && run.head_sha === baseSha && asRecord(run.repository)?.full_name === this.policy.repository && (run.event === "schedule" || run.event === "workflow_dispatch");
     const attemptCount = (run: Record<string, unknown>) => {
       const attempts = run.run_attempt;
@@ -167,7 +172,7 @@ export class HostedGitHub {
     let oldestRerunId = Infinity;
     let complete = false;
     let reset: { id: number; started: number; index: number } | undefined;
-    const lateOutcomes: MaintenanceOutcome[] = [];
+    const lateOutcomes: ObservedOutcome[] = [];
     const loadOlderRuns = async () => {
       if (olderRuns) return;
       olderRuns = [];
@@ -187,7 +192,11 @@ export class HostedGitHub {
       }
       if (!complete) throw new Error("maintenance-outcome-unavailable");
     };
-    const retain = async (outcome: MaintenanceOutcome, run: Record<string, unknown>, id: number, attempt: number) => {
+    const retain = async (record: MaintenanceOutcome, run: Record<string, unknown>, id: number, attempt: number) => {
+      const started = typeof run.run_started_at === "string" ? Date.parse(run.run_started_at) : NaN;
+      const outcome: ObservedOutcome = record.outcome === "blocked" && isTranslationAccessDenial(record.reason, record.stage) && Number.isFinite(started)
+        ? { ...record, retryAfter: started + TRANSLATION_ACCESS_DELAY_MS }
+        : record;
       if (reset) {
         // A reset on a late attempt cannot safely replace a boundary selected in run-ID order.
         if (outcome.retryBlocked) throw new Error("maintenance-outcome-unavailable");
@@ -198,7 +207,6 @@ export class HostedGitHub {
       if (outcome.retryBlocked) {
         await loadOlderRuns();
         if (!complete) throw new Error("maintenance-outcome-unavailable");
-        const started = typeof run.run_started_at === "string" ? Date.parse(run.run_started_at) : NaN;
         reset = { id, started, index: outcomes.length };
         outcomes.push(outcome);
         return false;
