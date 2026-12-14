@@ -1,3 +1,5 @@
+[![HOL Guard](https://img.shields.io/endpoint?url=https%3A%2F%2Fhol.org%2Fapi%2Fregistry%2Fbadges%2Fplugin%3Fslug%3Dnarimanisakhanov-creator%252Fomp-settings-ru%26metric%3Drelease)](https://hol.org/registry/plugins/narimanisakhanov-creator%2Fomp-settings-ru?utm_source=hol_marketplace&utm_medium=plugins_badge&utm_campaign=plugins&utm_content=narimanisakhanov-creator%2Fomp-settings-ru&ref=plugin-author-6fdb66d7)
+
 <p align="center"><a href="https://narimanisakhanov-creator.github.io/omp-settings-ru/"><img src="https://raw.githubusercontent.com/narimanisakhanov-creator/omp-settings-ru/main/assets/logo.svg" alt="" width="94"></a></p>
 <h1 align="center">omp-settings-ru</h1>
 <p align="center">Ищи настройки Oh My Pi по-русски и читай описания прямо в <code>/settings</code>.</p>
