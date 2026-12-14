@@ -48,14 +48,22 @@ describe("translation lifecycle", () => {
     expect(ui.label).toBe("Foreign label");
     expect(ui.description).toBe("Choose mode");
   });
-  test("changed known sources and unknown settings stay English", () => {
+  test("a catalog with no matching source skips without claiming the registry", () => {
     const { host, pack, ui } = fixture();
     ui.description = "New behavior";
     host.schema.unknown = { type: "boolean", default: false, ui: { tab: "general", label: "Unknown", description: "New" } };
-    const result = applyTranslations(host, pack);
+    expect(applyTranslations(host, pack)).toEqual({ status: "skipped", reason: "no-applicable-translations" });
     expect(ui.label).toBe("Mode");
     expect(host.schema.unknown.ui!.label).toBe("Unknown");
-    if (result.status === "applied") result.restore();
+
+    const updated: LocalePack = { locale: "ru", settings: { "test.mode": setting({
+      sourceHash: computeSourceHash(normalizeSource(ui)), label: "Новый режим",
+    }) } };
+    const result = applyTranslations(host, updated);
+    if (result.status !== "applied") throw new Error("Expected updated catalog to apply");
+    expect(ui.label).toBe("Новый режим");
+    expect(result.restore()).toEqual([]);
+    expect(ui.label).toBe("Mode");
   });
   test("structurally compatible unreviewed versions preserve round-trip ownership", () => {
     for (const version of ["18.8.1", "18.8.0-beta", "19.0.0"]) {

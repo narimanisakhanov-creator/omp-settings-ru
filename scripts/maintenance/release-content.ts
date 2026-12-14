@@ -132,17 +132,14 @@ export function renderCompatibility(versions: readonly string[], coverage: reado
   return [
     "## Поддерживаемые версии OMP",
     "",
-    "Цель — поддерживать три последние стабильные npm-версии OMP. Новые версии проходят проверки и добавляются последовательно; таблица показывает только измеренную поддержку.",
+    "Сколько настроек переведено полностью / сколько проверено в этой ветке:",
     "",
     `| OMP | ${DISPLAY_PLATFORMS.map(platform => PLATFORM_LABELS[platform]).join(" | ")} |`,
     "| --- | ---: | ---: | ---: |",
     ...rows,
     "",
-    "В ячейках — измеренное покрытие для каждой пары «версия × платформа» (`bun scripts/check-coverage.ts <версия> <платформа>`). Разные числа отражают разные измерения, а не округление.",
-    "Таблица относится к текущей копии репозитория. Совместимость опубликованного пакета определяется тегом его выпуска.",
-    "Источники: [манифест поддержанных хостов](test/fixtures/host-snapshots/supported-hosts.json) и CI для точного коммита [check.yml](.github/workflows/check.yml). Для платформ вне CI-раннера покрытие проверяется статически по исходникам пакета, без запуска нативной панели TUI.",
-    "",
-    "Для версий OMP вне таблицы полная совместимость не гарантируется, даже если некоторые строки совпадают. Неизвестный путь или изменившийся источник остаётся английским. Уровни доказательств описаны в [CONTRIBUTING](CONTRIBUTING.md#матрица-и-peer-диапазон).",
+    "Для установленной версии сверяйтесь с [выпуском](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest). Вне таблицы полное покрытие не гарантируется.",
+    `[Манифест](https://github.com/${RELEASE_REPOSITORY}/blob/main/test/fixtures/host-snapshots/supported-hosts.json) · [Проверки CI](https://github.com/${RELEASE_REPOSITORY}/blob/main/.github/workflows/check.yml) · [Как проверяется панель](CONTRIBUTING.md#матрица-и-peer-диапазон)`,
   ].join("\n");
 }
 

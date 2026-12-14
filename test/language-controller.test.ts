@@ -7,8 +7,9 @@ import { LanguageController } from "../src/language-controller";
 function fixture() {
   const ui = { tab: "interaction", label: "Mode", description: "Choose mode" };
   const host: HostMetadata = { version: "18.8.0", platform: "win32", schema: { mode: { type: "boolean", default: false, ui } } };
-  const pack: LocalePack = { locale: "ru", settings: { mode: { variants: [{ sourceHash: computeSourceHash(normalizeSource(ui)), label: "Режим", description: "Выберите режим", platforms: ["win32"], observedIn: [] }] } } };
-  return { ui, controller: new LanguageController(async () => host, pack) };
+  const mode: LocalePack["settings"][string] = { variants: [{ sourceHash: computeSourceHash(normalizeSource(ui)), label: "Режим", description: "Выберите режим", platforms: ["win32"], observedIn: [] }] };
+  const pack: LocalePack = { locale: "ru", settings: { mode, alternateMode: mode } };
+  return { host, ui, controller: new LanguageController(async () => host, pack) };
 }
 
 test("child transitions and shutdown cannot undo main-session language", async () => {
@@ -29,6 +30,36 @@ test("queued language choices finish in user order, then restore on shutdown", a
   await controller.setLanguage("ru", "main");
   await controller.setLanguage("en", "main");
   expect(ui.label).toBe("Mode");
+});
+
+test("no source match warns in English mode and allows retry after the source recovers", async () => {
+  const { ui, controller } = fixture();
+  ui.description = "New behavior";
+  expect(await controller.setLanguage("ru", "main")).toMatch(/перевод/i);
+  expect(controller.language).toBe("en");
+  expect(controller.restorationPending).toBe(false);
+  expect(ui.label).toBe("Mode");
+
+  ui.description = "Choose mode";
+  expect(await controller.setLanguage("ru", "main")).toBeUndefined();
+  expect(controller.language).toBe("ru");
+  expect(ui.label).toBe("Режим");
+  expect(await controller.shutdown("main")).toBeUndefined();
+  expect(ui.label).toBe("Mode");
+});
+
+test("Russian mode translates only matching sources and leaves changed ones in English", async () => {
+  const { host, ui, controller } = fixture();
+  const changed = { ...ui, description: "New behavior" };
+  host.schema.alternateMode = { type: "boolean", default: false, ui: changed };
+  expect(await controller.setLanguage("ru", "main")).toBeUndefined();
+  expect(controller.language).toBe("ru");
+  expect(ui.label).toBe("Режим");
+  expect(changed.label).toBe("Mode");
+  expect(changed.description).toBe("New behavior");
+  expect(await controller.setLanguage("en", "main")).toBeUndefined();
+  expect(ui.label).toBe("Mode");
+  expect(changed.description).toBe("New behavior");
 });
 
 test("incompatible hosts warn in Russian without exposing source exception details", async () => {

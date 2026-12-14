@@ -100,6 +100,19 @@ describe("renderCompatibility", () => {
   });
 });
 
+test("повторная подготовка выпуска сохраняет оформление настоящего README вокруг трёх блоков", async () => {
+  const original = await Bun.file(new URL("../README.md", import.meta.url)).text();
+  const input = makeInput();
+  const update = (readme: string) => buildReleaseDocuments(input, { readme, changelog: "" }).readme;
+  const outside = (text: string) => replaceCompatibility(replaceCoverageBadge(replaceVersionBadge(text, ""), ""), "");
+  const next = update(original);
+  expect(outside(next)).toBe(outside(original));
+  expect(next).toContain(renderVersionBadge(input.versions));
+  expect(next).toContain(renderCoverageBadge(input.versions, input.coverage));
+  expect(next).toContain(renderCompatibility(input.versions, input.coverage));
+  expect(update(next)).toBe(next);
+});
+
 describe("header badges", () => {
   test("печатает диапазон активного окна и полное покрытие самой новой версии", () => {
     expect(renderVersionBadge(VERSIONS)).toContain("https://img.shields.io/badge/OMP-18.8.7--18.12.6-8a2be2");

@@ -388,6 +388,44 @@ try {
     if (installed.contentHash !== legacyNpmInstall.contentHash) throw new Error(`collision-changed-install:${installed.contentHash}`);
     return reason;
   });
+  const beforeMigration = await seedState({enabled: false, enabledFeatures: null});
+  async function expectRefusal(suffix: string, reason: string): Promise<string> {
+    const original = await readFile(lockPath);
+    try {
+      await switchChannel("marketplace", suffix, "omp-settings-ru@omp-settings-ru");
+      throw new Error(`unexpected-migration:${suffix}`);
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes(reason)) throw error;
+    }
+    if (await Bun.file(join(home, `backup-${suffix}.json`)).exists()) throw new Error(`migration-started:${suffix}`);
+    if (!original.equals(await readFile(lockPath))) throw new Error(`migration-changed-lock:${suffix}`);
+    const installed = await identity({version: own.version});
+    if (installed.source !== "npm" || installed.contentHash !== legacyNpmInstall.contentHash) throw new Error("migration-changed-legacy-install");
+    return reason;
+  }
+  await step("migration-missing-catalog-refused", async () => {
+    await must(["plugin", "marketplace", "remove", "omp-settings-ru"]);
+    const reason = await expectRefusal("missing-catalog", "channel-catalog-required");
+    await must(["plugin", "marketplace", "add", catalogUrl]);
+    return reason;
+  });
+  await step("migration-invalid-sha-refused", async () => {
+    const good = catalog;
+    catalog = {...releaseCatalog, plugins: [{...own, source: {...own.source, sha: "0".repeat(40)}}]};
+    await must(["plugin", "marketplace", "update", "omp-settings-ru"]);
+    const reason = await expectRefusal("invalid-sha", "channel-catalog-commit-mismatch");
+    catalog = good;
+    await must(["plugin", "marketplace", "update", "omp-settings-ru"]);
+    return reason;
+  });
+  await step("migration-version-conflict-refused", async () => {
+    const conflict = structuredClone(beforeMigration);
+    conflict.plugins["omp-settings-ru"]!.version = "0.0.0-conflict";
+    await writeFile(lockPath, JSON.stringify(conflict));
+    const reason = await expectRefusal("version-conflict", "channel-legacy-version-mismatch");
+    await writeFile(lockPath, JSON.stringify(beforeMigration));
+    return reason;
+  });
   // Both feature representations a legacy lock can hold must survive the one-way migration.
   const migrationCases: {name: string; features: string[] | null}[] = [
     {name: "features-empty", features: []},

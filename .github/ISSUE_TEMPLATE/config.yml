@@ -2,4 +2,10 @@ blank_issues_enabled: true
 contact_links:
   - name: Сообщить об уязвимости приватно
     url: https://github.com/narimanisakhanov-creator/omp-settings-ru/security/advisories/new
-    about: Не публикуйте детали уязвимости и секреты в обычных issues.
+    about: Не публикуйте детали уязвимости в Issues или Discussions.
+  - name: Вопросы и идеи / Questions and ideas
+    url: https://github.com/narimanisakhanov-creator/omp-settings-ru/discussions
+    about: Обсудите установку, терминологию или предложение по развитию плагина.
+  - name: Частые вопросы
+    url: https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/docs/faq.md
+    about: Как обновить каталог, сменить язык или отключить перевод без потери настроек.

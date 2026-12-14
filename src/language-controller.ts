@@ -11,6 +11,7 @@ const refusalMessages: Readonly<Record<string, string>> = {
   "invalid-ui-options": "структура вариантов настройки несовместима",
   "host-read-failed": "метаданные хоста недоступны",
   "unsupported-locale-pack": "каталог перевода имеет неподдерживаемый язык",
+  "no-applicable-translations": "для текущих настроек нет подходящих переводов; сохранён исходный язык",
   "translation-already-active": "реестром уже владеет другой каталог перевода",
   "unsafe-property": "метаданные нельзя изменить и восстановить безопасно",
   "conflicting-translations": "общие метаданные содержат конфликтующие переводы",

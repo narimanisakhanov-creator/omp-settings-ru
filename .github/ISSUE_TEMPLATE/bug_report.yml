@@ -1,15 +1,18 @@
-name: ошибка
-description: Воспроизводимая ошибка перевода или поведения /settings
+name: Ошибка перевода или работы плагина
+description: Сообщите, какая строка переведена неверно или что не работает в /settings.
 title: "[bug] "
 body:
   - type: markdown
     attributes:
-      value: Не прикладывайте ключи, сессии и личные конфиги. Укажите фактические версии OMP и плагина; совместимость описана в README.
+      value: |
+        Проверьте [существующие Issues](https://github.com/narimanisakhanov-creator/omp-settings-ru/issues). Если ошибка уже описана, дополните её там.
+        Не публикуйте ключи, настройки профиля, личные пути и содержимое сессий. [Об уязвимости сообщите приватно](https://github.com/narimanisakhanov-creator/omp-settings-ru/security/advisories/new).
+        English reports are welcome. Include versions, OS, steps, expected and actual results.
   - type: input
     id: versions
     attributes:
-      label: Версии плагина и OMP
-      placeholder: omp-settings-ru <версия>, omp <версия>
+      label: Версии OMP и плагина
+      description: Из `omp --version` и `omp plugin list --json` скопируйте только номера версий.
     validations:
       required: true
   - type: input
@@ -21,12 +24,18 @@ body:
   - type: textarea
     id: steps
     attributes:
-      label: Как воспроизвести
-      description: Минимальные шаги, ожидаемый и фактический результат; ID настройки, если известен.
+      label: Как воспроизвести ошибку?
+      description: Перечислите шаги. Для ошибки перевода укажите название или ID настройки и исходную строку.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Что произошло и чего вы ожидали?
+      description: Для ошибки перевода приведите текущий текст и, если возможно, предложите исправление.
     validations:
       required: true
   - type: textarea
     id: evidence
     attributes:
-      label: Очищенный вывод или снимок
-      description: Без ключей, личных путей и содержимого сессий.
+      label: Снимок или фрагмент вывода без личных данных

@@ -260,6 +260,7 @@ test("malformed fixed release identifiers block staging", () => fixture(async ro
 async function packageFixture(root: string, entries?: Record<string, string>) {
   const bytes = await new Bun.Archive(entries ?? {
     "package/package.json": JSON.stringify({ name: "omp-settings-ru", version: "0.2.1", files: ["src"], omp: { extensions: ["./src/index.ts"] } }),
+    "package/README.en.md": "# English installation guide",
     "package/src/index.ts": 'export default function(pi) { pi.registerCommand("updater-proof", {description:"owned test",handler:async()=>{}}); }',
   }).bytes();
   const fixed = { ...pin, sha256: createHash("sha256").update(bytes).digest("hex") };
@@ -268,12 +269,20 @@ async function packageFixture(root: string, entries?: Record<string, string>) {
   return fixed;
 }
 
+test("staging rejects unlisted README variants", () => fixture(async root => {
+  const fixed = await packageFixture(root, { "package/README.private.md": "not for distribution" });
+  const receipt = await runUpdate({ ...options(root), pin: fixed });
+  expect(receipt.phase).toBe("blocked");
+  expect(receipt.refusal).toBe("package-unexpected-file");
+}));
+
 test("stage verifies native manager in disposable profile without activation", () => fixture(async root => {
   const fixed = await packageFixture(root);
   const receipt = await runUpdate({ ...options(root), pin: fixed });
   expect(receipt.phase, JSON.stringify(receipt)).toBe("staged");
   expect(receipt.smokePassed).toBe(true);
   expect(JSON.parse(await readFile(join(root, "stage", "package", "package.json"), "utf8")).version).toBe("0.2.1");
+  expect(await readFile(join(root, "stage", "package", "README.en.md"), "utf8")).toBe("# English installation guide");
 }), 60_000);
 
 test("identical owned stage resumes and refuses changed staged bytes", () => fixture(async root => {

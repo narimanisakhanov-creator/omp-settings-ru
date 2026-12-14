@@ -184,6 +184,7 @@ export function applyTranslations(host: HostMetadata, pack: LocalePack): ApplyTr
       ? error.message : "plan-failed";
     return { status: "skipped", reason: code };
   }
+  if (!mutations.length) return { status: "skipped", reason: "no-applicable-translations" };
   let attempted = -1;
   try {
     for (let index = 0; index < mutations.length; index++) {

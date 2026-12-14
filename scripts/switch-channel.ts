@@ -1,5 +1,6 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import type { MarketplaceCatalog } from "./marketplace-catalog";
 
 /**
  * One-way state-preserving migration from a legacy npm user-install to the single
@@ -138,10 +139,14 @@ export async function migrateLegacyInstall(port: MigrationPort, backup: ChannelB
   }
 }
 
+function releaseTag(version: string): string {
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("channel-version-invalid");
+  return `v${version}`;
+}
+
 /** Rollback-only: reconstruct the exact legacy npm release so a failed migration can restore it. */
 export function npmSpecFor(version: string): string {
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error("channel-version-invalid");
-  return `github:${NPM_REPOSITORY}#v${version}`;
+  return `github:${NPM_REPOSITORY}#${releaseTag(version)}`;
 }
 
 function option(args: string[], name: string): string {
@@ -218,10 +223,37 @@ async function run(): Promise<void> {
   const actualNpmPath = typeof npm[0]!.path === "string" ? resolve(npm[0]!.path) : undefined;
   const samePath = actualNpmPath !== undefined && (process.platform === "win32" ? actualNpmPath.toLowerCase() === expectedNpmPath.toLowerCase() : actualNpmPath === expectedNpmPath);
   if (!samePath) throw new Error("legacy-npm-install-outside-user-plugins-remove-project-or-explicit-roots-first");
+  // The target profile, not the caller's default profile, must already own the catalog.
+  const registry = Bun.file(join(home, ".omp", "profiles", profile, "marketplaces.json"));
+  if (!await registry.exists()) throw new Error("channel-catalog-required");
+  const { marketplaces } = await registry.json() as { marketplaces: { name: string; catalogPath: string }[] };
+  const entry = marketplaces.find(item => item.name === PACKAGE_NAME);
+  if (!entry || !await Bun.file(entry.catalogPath).exists()) throw new Error("channel-catalog-required");
+  const catalog: MarketplaceCatalog = await Bun.file(entry.catalogPath).json();
+  const plugin = catalog.plugins.find(item => item.name === PACKAGE_NAME);
+  if (catalog.name !== PACKAGE_NAME || !plugin || plugin.source.source !== "github" || plugin.source.repo !== NPM_REPOSITORY ||
+      plugin.source.ref !== releaseTag(plugin.version) || !/^[a-f0-9]{40}$/.test(plugin.source.sha)) throw new Error("channel-catalog-invalid");
   const source: Channel = "npm";
   // Validate the lock before any destructive command, so malformed own state never reaches uninstall.
   const lock = await readLock();
   const state = parsePluginState(lock.plugins[PACKAGE_NAME], PACKAGE_NAME);
+  if (state.version !== npm[0]!.version) throw new Error("channel-legacy-version-mismatch");
+  // Verify both the destination and the rollback tag before native uninstall can discard state.
+  const previous = `refs/tags/${releaseTag(state.version)}`;
+  const next = `refs/tags/${plugin.source.ref}`;
+  const refs = [...new Set([previous, next])].flatMap(ref => [ref, `${ref}^{}`]);
+  const remote = Bun.spawn(["git", "ls-remote", "--tags", `https://github.com/${NPM_REPOSITORY}.git`, ...refs], {
+    cwd: home, env: { ...env, GIT_TERMINAL_PROMPT: "0" }, stdout: "pipe", stderr: "ignore", timeout: 60_000,
+  });
+  const [lines, exit] = await Promise.all([new Response(remote.stdout).text(), remote.exited]);
+  if (exit !== 0) throw new Error("channel-tags-unverifiable");
+  const hashes = new Map<string, string>();
+  for (const line of lines.trim().split(/\r?\n/)) {
+    const [sha, ref] = line.split("\t");
+    if (sha && ref) hashes.set(ref, sha);
+  }
+  if (!hashes.has(previous)) throw new Error("channel-rollback-tag-missing");
+  if ((hashes.get(`${next}^{}`) ?? hashes.get(next)) !== plugin.source.sha) throw new Error("channel-catalog-commit-mismatch");
   const rootFields = Object.fromEntries(Object.entries(lock.document).filter(([key]) => key !== "plugins" && key !== "settings"));
   const backup: ChannelBackup = { source, profile, state, rootFields, pluginFields: lock.plugins[PACKAGE_NAME] as { [key: string]: unknown }, ...(Object.hasOwn(lock.settings, PACKAGE_NAME) ? { settings: lock.settings[PACKAGE_NAME] } : {}) };
   await writeFile(backupPath, JSON.stringify(backup, null, 2) + "\n", { flag: "wx", mode: 0o600 });
