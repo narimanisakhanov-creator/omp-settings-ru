@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { resolveLiveness, selectLiveOmpRows, type UpdateOptions } from "../scripts/maintenance/updater.ts";
 import type { ReleasePin, UpdateReceipt } from "../scripts/maintenance/contracts.ts";
 import { updaterTestExecutable } from "../scripts/ci/prepare-host.ts";
-import { withWindowsRelease } from "./owned-temp.ts";
+import { withWindowsRelease } from "../scripts/owned-temp.ts";
 
 const executable = updaterTestExecutable(process.env, () => Bun.which("omp"));
 const versionProbe = Bun.spawnSync([executable, "--version"], { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
