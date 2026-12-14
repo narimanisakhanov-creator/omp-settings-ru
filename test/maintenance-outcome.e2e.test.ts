@@ -54,7 +54,9 @@ async function transport(cycles: readonly MarkerCycle[], base = baseSha, totalCo
       return Response.json({ jobs: [
         { name: "prepare", conclusion: marker ? "success" : "skipped" },
         { name: "discover", steps: cycle?.selectionUploadFailed ? [{ name: `Record selected candidate ${candidateVersion}`, conclusion: "failure" }] : [] },
-        ...(marker ? [{ name: "translate", run_id: cycle.id, run_attempt: attempt, head_sha: base, status: "completed", conclusion: "failure", steps: marker.duplicate ? [step, step] : [step], ...marker.job }] : []),
+        ...(marker ? [{ name: "translate", run_id: cycle.id, run_attempt: attempt, head_sha: base, status: "completed", conclusion: "failure", steps: [
+          step, marker.duplicate ? step : { ...step, name: markerName(attempt).replace("403", marker.status === 402 ? "403" : "402"), conclusion: "skipped" },
+        ], ...marker.job }] : []),
       ] });
     }
     const artifacts = path.match(/\/actions\/runs\/(\d+)\/artifacts$/);
@@ -115,6 +117,17 @@ for (const status of [402, 403] as const) test(`exact same-attempt ${status} mar
   expect(history).toEqual(Array.from({ length: 4 }, () => ({ schemaVersion: 1, baseSha, candidateVersion, stage: "translate", outcome: "blocked", reason: `model-http-${status}`, retryable: true })));
   expect(canStartPreparation(history, baseSha, candidateVersion, false)).toBe(true);
   expect(fixture.requests.some(path => path.endsWith("/zip"))).toBe(false);
+});
+
+for (const status of [402, 403]) test(`a deferred tick does not renew or erase the ${status} retry window`, async () => {
+  const common = { schemaVersion: 1, baseSha, candidateVersion };
+  const fixture = await transport([
+    { id: 501, attemptStarts: ["2026-01-03T08:00:00Z"], value: { ...common, stage: "translate", outcome: "blocked", reason: `model-http-${status}`, retryable: true, ordinaryFailures: 1 } },
+    { id: 502, attemptStarts: ["2026-01-03T11:00:00Z"], runConclusion: "success", value: { ...common, stage: "discover", outcome: "deferred", reason: "translation-access-cooldown", retryable: false } },
+  ]);
+  const history = await fixture.github.readOutcomes(baseSha, candidateVersion);
+  expect(history.map(item => item.retryAfter)).toEqual([Date.parse("2026-01-03T14:00:00Z"), undefined]);
+  expect(preparationDebt(history, baseSha, candidateVersion, false)).toBe(1);
 });
 
 for (const expired of [false, true]) test(`latest ${expired ? "marker" : "artifact"} checkpoint bounds 126 denials and retains an old ordinary failure`, async () => {
@@ -280,7 +293,11 @@ for (const recovered of [false, true]) test(recovered ? "discovery progresses af
   const support = async (versions: string[]) => writeFile(join(root, "test/fixtures/host-snapshots/supported-hosts.json"), JSON.stringify({ schemaVersion: 1, historical: [], versions: versions.map(version => ({ version, package: `omp-host-${version.replaceAll(".", "")}`, platforms: ["win32", "darwin", "linux"], baselines: { win32: "a".repeat(64), darwin: "b".repeat(64), linux: "c".repeat(64) } })) }));
   await support(["18.13.1", "18.13.2", "18.13.3"]);
   git("init", "-b", "main"); git("add", "."); git("commit", "-m", "accepted"); const base = git("rev-parse", "HEAD");
-  const fixture = await transport(recovered ? [{ id: 105 }, { id: 106, missing: true, selected: false, marker: { name: `${markerName(1)} ordinary_failures=1` } }] : [{ id: 106, retryable: false, reason: "candidate-content-invalid" }], base);
+  const started = "2026-01-03T08:00:00Z";
+  const fixture = await transport(recovered ? [
+    { id: 105 },
+    { id: 106, attemptStarts: [started], missing: true, selected: false, marker: { name: `${markerName(1)} ordinary_failures=1` } },
+  ] : [{ id: 106, retryable: false, reason: "candidate-content-invalid" }], base);
   const actualFetch = globalThis.fetch;
   let companionRequests = 0;
   spyOn(globalThis, "fetch").mockImplementation(((url: string | URL | Request, init?: RequestInit) => {
@@ -296,9 +313,22 @@ for (const recovered of [false, true]) test(recovered ? "discovery progresses af
   try {
     if (recovered) {
       const policy = validatePolicy(rawPolicy);
+      const retryAt = Date.parse("2026-01-03T14:00:00Z");
+      const clock = spyOn(Date, "now").mockReturnValue(retryAt - 1);
+      for (const trigger of ["schedule", "workflow_dispatch"]) {
+        process.env.GITHUB_EVENT_NAME = trigger;
+        expect(await discover(root, base, policy, fixture.github)).toMatchObject({ mode: "deferred", candidateVersion, reason: "translation-access-cooldown" });
+      }
+      expect(companionRequests).toBe(0);
+      expect(fixture.requests.some(path => path.includes("/releases/tags/"))).toBe(false);
+      process.env.RETRY_BLOCKED = "true";
+      expect(await discover(root, base, policy, fixture.github)).toMatchObject({ mode: "prepare", ordinaryFailures: 0 });
+      delete process.env.RETRY_BLOCKED;
+      expect(companionRequests).toBe(4);
+      clock.mockReturnValue(retryAt);
       expect(await discover(root, base, policy, fixture.github)).toEqual({ mode: "prepare", candidateVersion, baseSha: base, ordinaryFailures: 1 });
       expect(fixture.requests.some(path => path.includes("/runs/105/"))).toBe(false);
-      expect(companionRequests).toBe(4);
+      expect(companionRequests).toBe(8);
       await writeFile(join(root, "package.json"), JSON.stringify({ devDependencies: { "@oh-my-pi/pi-coding-agent": candidateVersion } }));
       await support(["18.13.2", "18.13.3", candidateVersion]);
       git("add", "package.json", "test"); git("commit", "-m", "accept recovered version");
@@ -306,7 +336,7 @@ for (const recovered of [false, true]) test(recovered ? "discovery progresses af
       const calls = fixture.requests.length;
       expect(await discover(root, accepted, policy, fixture.github)).toEqual({ mode: "no-work", candidateVersion, baseSha: accepted });
       expect(fixture.requests.slice(calls)).not.toContainEqual(expect.stringContaining("/actions/workflows/"));
-      expect(companionRequests).toBe(4);
+      expect(companionRequests).toBe(8);
       return;
     }
     await expect(discover(root, base, validatePolicy(rawPolicy), fixture.github)).rejects.toThrow("maintenance-outcome-blocked");
@@ -345,11 +375,27 @@ for (const status of [402, 403]) test(`the outcome writer persists same-attempt 
     const stderr = await new Response(child.stderr).text();
     expect(await child.exited, stderr).toBe(0);
     const outcome = await Bun.file(join(root, "maintenance-outcome.json")).json();
-    expect(outcome.reason).toBe(`model-http-${status}`);
-    expect(outcome.retryable).toBe(true);
-    expect(outcome.ordinaryFailures).toBe(attempt === "1" ? Number(debt) : undefined);
+    if (attempt === "1") {
+      expect(outcome).toMatchObject({ reason: `model-http-${status}`, retryable: true, ordinaryFailures: Number(debt) });
+    } else {
+      expect(outcome).toMatchObject({ stage: "discover", outcome: "deferred", reason: "fresh-discovery-required", retryable: false });
+      expect(outcome.ordinaryFailures).toBeUndefined();
+    }
     expect(outcome.retryBlocked).toBe(attempt === "1" && reset === "true" ? true : undefined);
   }
+});
+
+for (const prepare of ["skipped", "success"]) test(`a partial rerun with ${prepare} preparation and a stale admission is deferred`, async () => {
+  const root = await mkdtemp(join(tmpdir(), "outcome-stale-")); cleanup.push(() => rm(root, { recursive: true, force: true }));
+  const needs = {
+    discover: { result: "success", outputs: { base: baseSha, version: candidateVersion, mode: "prepare", admission_attempt: "1" } },
+    prepare: { result: prepare }, translate: { result: "skipped" },
+  };
+  const child = Bun.spawn([process.execPath, join(import.meta.dir, "../scripts/maintenance/outcome.ts")], {
+    cwd: root, env: { PATH: process.env.PATH, GITHUB_RUN_ATTEMPT: "2", OUTCOME_NEEDS: JSON.stringify(needs) }, stdout: "pipe", stderr: "pipe",
+  });
+  expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
+  expect(await Bun.file(join(root, "maintenance-outcome.json")).json()).toMatchObject({ outcome: "deferred", reason: "fresh-discovery-required" });
 });
 
 test("actual outcome writer keeps discovery prerequisites retryable but rejects verification denials", async () => {

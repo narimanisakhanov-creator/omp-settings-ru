@@ -62,10 +62,18 @@ export async function publishCandidate(checkout: string, root: string, github: H
 async function waitChecks(github: HostedGitHub, sha: string, versions: readonly string[], branch: string): Promise<void> {
   await ensureCheckRun(github, sha, versions, branch);
 }
-export async function workflowRecovery(github: HostedGitHub, path: "release.yml" | "marketplace-index.yml", tag: string, sha: string, recovered: Set<string>): Promise<boolean> {
+
+type PublicationWorkflow = "release.yml" | "marketplace-index.yml";
+// One finalization of one tag/SHA. Each workflow gets its own earliest dispatch time;
+// once observed or dispatched, a transiently empty listing must not start another run.
+type RecoveryState = { deadline: number; reruns: Set<string> } & Partial<Record<PublicationWorkflow, number | "handled">>;
+const triggerGraceMs = 60_000;
+
+export async function workflowRecovery(github: HostedGitHub, path: PublicationWorkflow, tag: string, sha: string, state: RecoveryState): Promise<boolean> {
   const root = `repos/${github.policy.repository}`;
   const query = path === "release.yml" ? `head_sha=${sha}` : "";
   diagnostic("workflow-recovery", { stage: "read-runs", workflow: path === "release.yml" ? "release" : "marketplace" });
+  const polledAt = Date.now();
   const listed = await github.list(`${root}/actions/workflows/${path}/runs${query ? `?${query}` : ""}`, "workflow_runs");
   const tagBound = new Set<string>();
   let unknownBinding = false;
@@ -105,7 +113,9 @@ export async function workflowRecovery(github: HostedGitHub, path: "release.yml"
     }
     // A title is only a deduplication hint. Missing proof is never permission to replace
     // a possibly related run with a fresh dispatch and thereby reset its durable budget.
-    if (!tagBound.has(origin.id) && (run.display_title === `marketplace-index ${tag}` || artifacts.length === 0)) {
+    const sameTitle = run.display_title === `marketplace-index ${tag}`;
+    if (sameTitle) state[path] = "handled";
+    if (!tagBound.has(origin.id) && (sameTitle || artifacts.length === 0)) {
       unknownBinding = true;
       newestUnknownRun = Math.max(newestUnknownRun, Number(origin.id));
     }
@@ -117,18 +127,25 @@ export async function workflowRecovery(github: HostedGitHub, path: "release.yml"
   });
   runs.sort((a, b) => Number(b.id) - Number(a.id));
   const run = runs[0];
+  if (run) state[path] = "handled";
   if (run && newestUnknownRun > Number(run.id)) {
     diagnostic("workflow-recovery", { stage: "await-unknown-run", workflow: path === "release.yml" ? "release" : "marketplace" });
     return false;
   }
   if (!run) {
-    const title = path === "marketplace-index.yml" ? `marketplace-index ${tag}` : undefined;
-    const duplicate = title && listed.some(row => row.display_title === title && row.status !== "completed");
-    if (!recovered.has(path) && !duplicate && !unknownBinding) {
-      diagnostic("workflow-recovery", { stage: "dispatch", workflow: path === "release.yml" ? "release" : "marketplace" });
-      await github.command(path === "release.yml" ? ["workflow", "run", path, "--repo", github.policy.repository, "--ref", tag] : ["workflow", "run", path, "--repo", github.policy.repository, "--ref", "main", "-f", `tag=${tag}`], true);
-      recovered.add(path);
+    const dispatchAfter = state[path];
+    if (unknownBinding || dispatchAfter === "handled") return false;
+    // Tag age is unknown on resume. Require a fresh poll after grace in both cases,
+    // not an old GET that happened to finish after the cutoff.
+    if (dispatchAfter === undefined || polledAt < dispatchAfter) {
+      state[path] = dispatchAfter ?? polledAt + triggerGraceMs;
+      diagnostic("workflow-recovery", { stage: "await-trigger", workflow: path === "release.yml" ? "release" : "marketplace" });
+      return false;
     }
+    if (Date.now() >= state.deadline) return false;
+    diagnostic("workflow-recovery", { stage: "dispatch", workflow: path === "release.yml" ? "release" : "marketplace" });
+    await github.command(path === "release.yml" ? ["workflow", "run", path, "--repo", github.policy.repository, "--ref", tag] : ["workflow", "run", path, "--repo", github.policy.repository, "--ref", "main", "-f", `tag=${tag}`], true);
+    state[path] = "handled";
     return false;
   }
   if (run.status !== "completed") diagnostic("workflow-recovery", { stage: "wait-run", workflow: path === "release.yml" ? "release" : "marketplace" });
@@ -138,10 +155,10 @@ export async function workflowRecovery(github: HostedGitHub, path: "release.yml"
     const attempt = Number(run.run_attempt);
     if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt >= 3) throw new Error(`publisher-checks-retries-exhausted:${run.id}`);
     const key = `${path}:${run.id}:${attempt}`;
-    if (!recovered.has(key)) {
+    if (!state.reruns.has(key) && Date.now() < state.deadline) {
       diagnostic("workflow-recovery", { stage: "rerun-failed", workflow: path === "release.yml" ? "release" : "marketplace", attempt });
       await github.command(["run", "rerun", String(run.id), "--repo", github.policy.repository, "--failed"], true);
-      recovered.add(key);
+      state.reruns.add(key);
     }
     return false;
   }
@@ -237,7 +254,7 @@ export async function finalizeCandidate(checkout: string, version: string, githu
   if (branchHead) diagnostic("finalize", { stage: "cleanup-delete-branch" });
   if (branchHead) await github.checks.deleteBranch(branch);
   const deadline = Date.now() + github.policy.deadlinesMs.release;
-  const recovered = new Set<string>();
+  const recovery: RecoveryState = { deadline, reruns: new Set() };
   diagnostic("finalize", { stage: "wait-publication", tag });
   while (Date.now() < deadline) {
     const checkRun = await github.checks.checkWorkflowRun(mergeSha);
@@ -258,9 +275,10 @@ export async function finalizeCandidate(checkout: string, version: string, githu
     diagnostic("finalize", { stage: "recover-publication", tag });
     if (proof.kind === "blocked") throw new Error(proof.reason);
     const release = await github.checks.releaseState(tag);
-    const releaseReady = await workflowRecovery(github, "release.yml", tag, mergeSha, recovered);
-    if (release?.draft && release.assets.length >= 3 && releaseReady) await workflowRecovery(github, "marketplace-index.yml", tag, mergeSha, recovered);
-    await Bun.sleep(15_000);
+    const releaseReady = await workflowRecovery(github, "release.yml", tag, mergeSha, recovery);
+    if (release?.draft && release.assets.length >= 3 && releaseReady) await workflowRecovery(github, "marketplace-index.yml", tag, mergeSha, recovery);
+    const remaining = deadline - Date.now();
+    if (remaining > 0) await Bun.sleep(Math.min(15_000, remaining));
   }
   diagnostic("finalize", { stage: "publication-timeout", tag });
   throw new Error("release-publication-timeout");

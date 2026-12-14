@@ -59,7 +59,8 @@ jobs:
           retention-days: 90
   prepare:
     needs: discover
-    if: needs.discover.outputs.mode == 'prepare'
+    # A partial rerun must not bypass discovery's retry window or reuse a previous admission.
+    if: needs.discover.outputs.mode == 'prepare' && needs.discover.outputs.admission_attempt == github.run_attempt
     timeout-minutes: 45
     runs-on: ubuntu-24.04
     permissions:
@@ -91,6 +92,7 @@ jobs:
           retention-days: 7
   translate:
     needs: [discover, prepare]
+    if: needs.discover.outputs.admission_attempt == github.run_attempt
     timeout-minutes: 30
     runs-on: ubuntu-24.04
     permissions:

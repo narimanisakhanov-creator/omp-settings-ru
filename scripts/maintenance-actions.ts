@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { asRecord, parseStrictJSON } from "./maintenance/json";
 import { loadAcceptedPolicy, validatePolicy, compareVersions } from "./maintenance/policy";
 import { git, stableVersion, validateBundle, writeBundleManifest, type Candidate } from "./maintenance/actions-bundle";
-import { HostedGitHub } from "./maintenance/actions-github";
+import { HostedGitHub, type ObservedOutcome } from "./maintenance/actions-github";
 import { prepareCandidate, PreparationError } from "./maintenance/actions-candidate";
 import { snapshotValue } from "./maintenance/snapshots";
 import { verifyCandidate } from "./maintenance/actions-verify";
@@ -15,7 +15,7 @@ import { requestModelJSON, ModelRequestError } from "./maintenance/model";
 import { selectFixedHostAsset } from "./ci/prepare-host";
 import { SUPPORTED_HOSTS, validateSupportedHostsManifest } from "./maintenance/paths";
 import { pendingWindowVersions, selectUpstreamWindow } from "./maintenance/upstream-window";
-import { preparationDebt, classifyOutcomeReason, sanitizeOutcomeReason, type MaintenanceOutcome, type OutcomeStage } from "./maintenance/outcome";
+import { preparationDebt, classifyOutcomeReason, sanitizeOutcomeReason, TRANSLATION_COOLDOWN, type OutcomeStage } from "./maintenance/outcome";
 import { diagnostic } from "./maintenance/diagnostics";
 
 const REGISTRY_LIMIT = 32 * 1024 * 1024;
@@ -66,7 +66,7 @@ async function fetchJSONBounded(url: string): Promise<unknown> {
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
   return parseStrictJSON(new TextDecoder().decode(bytes));
 }
-export interface Discovery { readonly mode: "no-work" | "prepare" | "resume" | "blocked"; readonly candidateVersion?: string; readonly baseSha: string; readonly reason?: string; readonly ordinaryFailures?: 0 | 1 }
+export interface Discovery { readonly mode: "no-work" | "deferred" | "prepare" | "resume" | "blocked"; readonly candidateVersion?: string; readonly baseSha: string; readonly reason?: string; readonly ordinaryFailures?: 0 | 1 }
 export async function discover(checkout: string, baseSha: string, policy: ControllerPolicy, github: HostedGitHub, requested?: string): Promise<Discovery> {
   const paused = process.env.MAINTENANCE_PAUSED;
   if (paused !== undefined && paused !== "" && paused !== "true" && paused !== "false") throw new Error("maintenance-pause-invalid");
@@ -150,7 +150,7 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
   const retryBlocked = process.env.RETRY_BLOCKED === "true" && process.env.GITHUB_EVENT_NAME === "workflow_dispatch";
   if (process.env.RETRY_BLOCKED === "true" && !retryBlocked) throw new Error("retry-blocked-manual-only");
   if (retryBlocked && process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, "\nManual retry_blocked starts a new preparation cycle; CI attempt limits remain unchanged.\n");
-  let outcomes: readonly MaintenanceOutcome[];
+  let outcomes: readonly ObservedOutcome[];
   diagnostic("discover.outcomes", { phase: "start", version: candidateVersion, retryBlocked });
   try { outcomes = await github.readOutcomes(baseSha, candidateVersion); }
   catch (error) {
@@ -159,8 +159,12 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
     if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, "\nManual reset acknowledges unavailable previous outcome evidence.\n");
   }
   const ordinaryFailures = preparationDebt(outcomes, baseSha, candidateVersion, retryBlocked);
-  diagnostic("discover.outcomes", { phase: ordinaryFailures === null ? "blocked" : "admitted", version: candidateVersion, ordinaryFailures: ordinaryFailures ?? undefined, observed: outcomes.length, retryBlocked });
+  // A later poll must neither renew the delay nor hide a late rerun of an older run.
+  const now = Date.now();
+  const deferred = !retryBlocked && outcomes.some(item => item.retryAfter !== undefined && item.retryAfter > now);
+  diagnostic("discover.outcomes", { phase: ordinaryFailures === null ? "blocked" : deferred ? "deferred" : "admitted", version: candidateVersion, ordinaryFailures: ordinaryFailures ?? undefined, observed: outcomes.length, retryBlocked });
   if (ordinaryFailures === null) throw new Error("maintenance-outcome-blocked");
+  if (deferred) return { mode: "deferred", candidateVersion, baseSha, reason: TRANSLATION_COOLDOWN };
   for (const name of ["pi-coding-agent", "pi-natives", "pi-tui", "pi-utils"]) {
     let value: unknown;
     try { value = await fetchRegistryJSON(`https://registry.npmjs.org/@oh-my-pi%2F${name}/${candidateVersion}`, name, candidateVersion); }

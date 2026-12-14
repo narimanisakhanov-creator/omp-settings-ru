@@ -55,6 +55,17 @@ for (const status of [402, 403]) test(`a ${status} checkpoint carries an admitte
   }
 });
 
+test("deferral is neither a failure nor a release and cannot conceal a failed discovery", () => {
+  const input = { baseSha, candidateVersion: "18.13.4", mode: "deferred", discover: { result: "success", reason: "translation-access-cooldown" } };
+  const deferred = outcomeFromJobs(input);
+  expect(deferred).toMatchObject({ stage: "discover", outcome: "deferred", reason: "translation-access-cooldown", retryable: false });
+  expect(canStartPreparation([blocked(), deferred!], baseSha, input.candidateVersion, false)).toBe(true);
+  expect(canStartPreparation([blocked(), blocked(), deferred!], baseSha, input.candidateVersion, false)).toBe(false);
+  expect(outcomeFromJobs({ ...input, discover: { result: "cancelled" } })).toMatchObject({ outcome: "blocked", reason: "discover-cancelled" });
+  expect(() => parseOutcome({ ...deferred, stage: "verify" })).toThrow("maintenance-outcome-invalid");
+  expect(() => parseOutcome({ ...deferred, retryAfter: 1 })).toThrow("maintenance-outcome-invalid");
+});
+
 test("writer preserves typed failure and release/retirement distinction", () => {
   const common = { baseSha, candidateVersion: "18.13.4", mode: "prepare", discover: { result: "success" }, prepare: { result: "failure", reason: "registry-http-503", retryable: "true" } };
   expect(outcomeFromJobs(common)).toMatchObject({ stage: "prepare", outcome: "blocked", reason: "registry-http-503", retryable: true });

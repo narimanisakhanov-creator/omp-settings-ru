@@ -67,6 +67,9 @@ import {join} from "node:path";
 const args = process.argv.slice(2);
 let path = args[1], method = "GET", directory;
 if(args[0]==="run" && args[1]==="rerun" && args.includes("--failed")) {path="fixture/rerun/"+args[2];method="POST";}
+else if(args[0]==="workflow" && args[1]==="run") {
+ path="fixture/dispatch/"+args[2]+"/"+args[args.indexOf("--ref")+1]+(args.includes("-f")?"?"+args[args.indexOf("-f")+1]:"");method="POST";
+}
 else if(args[0]==="run" && args[1]==="download") {path="fixture/receipt/"+args[2];directory=args[args.indexOf("--dir")+1];}
 else if(args[0]!=="api") throw new Error("fixture refuses unknown command");
 const headers = {};
@@ -432,6 +435,99 @@ test("HTTP attempt three remains exhausted after a new controller starts", async
   expect((await requests()).some(row => row.key.startsWith("/fixture/rerun/"))).toBe(false);
 }, 30000);
 
+const releaseRuns = `/repos/${repository}/actions/workflows/release.yml/runs?head_sha=${sha}&per_page=100&page=1`;
+const releaseRun = workflow({id: 1001, path: ".github/workflows/release.yml", head_branch: tag});
+function recoveryState() { return {deadline: Date.now() + 180_000, reruns: new Set<string>()}; }
+
+test("HTTP delayed tag push is observed without dispatch, including on resume", async () => {
+  await fixture();
+  sequence(releaseRuns, [
+    {workflow_runs: []},
+    {workflow_runs: [{...releaseRun, status: "queued", conclusion: null}]},
+    {workflow_runs: [releaseRun]},
+    {workflow_runs: [releaseRun]},
+    {workflow_runs: []},
+  ]);
+  await saveRoutes();
+  let clock = 0;
+  spyOn(Date, "now").mockImplementation(() => clock);
+  const github = new HostedGitHub(policy, "fixture");
+  const state = recoveryState();
+  expect(await workflowRecovery(github, "release.yml", tag, sha, state)).toBe(false);
+  clock = 15_000;
+  expect(await workflowRecovery(github, "release.yml", tag, sha, state)).toBe(false);
+  clock = 30_000;
+  expect(await workflowRecovery(github, "release.yml", tag, sha, state)).toBe(true);
+  expect(await workflowRecovery(github, "release.yml", tag, sha, recoveryState())).toBe(true);
+  clock = 75_000;
+  expect(await workflowRecovery(github, "release.yml", tag, sha, state)).toBe(false);
+  expect((await requests()).some(row => row.key.startsWith("/fixture/dispatch/"))).toBe(false);
+}, 30000);
+
+for (const [path, runs, dispatch] of [
+  ["release.yml", releaseRuns, `/fixture/dispatch/release.yml/${tag}`],
+  ["marketplace-index.yml", `/repos/${repository}/actions/workflows/marketplace-index.yml/runs?per_page=100&page=1`, `/fixture/dispatch/marketplace-index.yml/main?tag=${tag}`],
+] as const) test(`HTTP missing ${path} trigger dispatches once after sixty seconds of absence`, async () => {
+  await fixture();
+  route(runs, {workflow_runs: path === "release.yml" ? [{...releaseRun, head_sha: otherSha}, {...releaseRun, id: 1002, head_branch: "v0.5.0"}] : []});
+  route(dispatch, {});
+  await saveRoutes();
+  let clock = 0;
+  spyOn(Date, "now").mockImplementation(() => clock);
+  const github = new HostedGitHub(policy, "fixture");
+  const state = recoveryState();
+  for (clock of [0, 15_000, 30_000, 45_000, 59_999, 60_000, 75_000]) {
+    expect(await workflowRecovery(github, path, tag, sha, state)).toBe(false);
+    expect((await requests()).filter(row => row.key === dispatch)).toHaveLength(clock < 60_000 ? 0 : 1);
+  }
+}, 30000);
+
+test("HTTP resumed release success does not consume the marketplace trigger grace", async () => {
+  await fixture();
+  route(releaseRuns, {workflow_runs: [releaseRun]});
+  const runs = `/repos/${repository}/actions/workflows/marketplace-index.yml/runs?per_page=100&page=1`;
+  route(runs, {workflow_runs: []});
+  const dispatch = `/fixture/dispatch/marketplace-index.yml/main?tag=${tag}`;
+  route(dispatch, {});
+  await saveRoutes();
+  let clock = 0;
+  spyOn(Date, "now").mockImplementation(() => clock);
+  const github = new HostedGitHub(policy, "fixture");
+  const state = recoveryState();
+  expect(await workflowRecovery(github, "release.yml", tag, sha, state)).toBe(true);
+  clock = 75_000;
+  expect(await workflowRecovery(github, "marketplace-index.yml", tag, sha, state)).toBe(false);
+  expect((await requests()).some(row => row.key === dispatch)).toBe(false);
+  clock = 135_000;
+  expect(await workflowRecovery(github, "marketplace-index.yml", tag, sha, state)).toBe(false);
+  expect((await requests()).filter(row => row.key === dispatch)).toHaveLength(1);
+}, 30000);
+
+test("HTTP missing tag push cannot dispatch when the publication deadline expires during grace", async () => {
+  await fixture();
+  route(releaseRuns, {workflow_runs: []});
+  await saveRoutes();
+  let clock = 0;
+  spyOn(Date, "now").mockImplementation(() => clock);
+  const github = new HostedGitHub(policy, "fixture");
+  const state = {...recoveryState(), deadline: 60_000};
+  expect(await workflowRecovery(github, "release.yml", tag, sha, state)).toBe(false);
+  clock = 60_000;
+  expect(await workflowRecovery(github, "release.yml", tag, sha, state)).toBe(false);
+  expect((await requests()).some(row => row.key.startsWith("/fixture/dispatch/"))).toBe(false);
+}, 30000);
+
+test("HTTP failed tag push immediately reruns failed jobs only once for the observed attempt", async () => {
+  await fixture();
+  route(releaseRuns, {workflow_runs: [{...releaseRun, conclusion: "failure"}]});
+  route("/fixture/rerun/1001", {});
+  await saveRoutes();
+  const github = new HostedGitHub(policy, "fixture");
+  const state = recoveryState();
+  for (let poll = 0; poll < 2; poll++) expect(await workflowRecovery(github, "release.yml", tag, sha, state)).toBe(false);
+  expect((await requests()).filter(row => row.key === "/fixture/rerun/1001")).toHaveLength(1);
+}, 30000);
+
 async function publisherFixture(event: "workflow_dispatch" | "workflow_run", attempt: number) {
   await fixture();
   const run = {id: 1002, run_attempt: attempt, path: ".github/workflows/marketplace-index.yml", event,
@@ -449,23 +545,33 @@ async function publisherFixture(event: "workflow_dispatch" | "workflow_run", att
 
 for (const event of ["workflow_run", "workflow_dispatch"] as const) test(`HTTP ${event} publisher reuses attempt-one prepublish proof without REST inputs`, async () => {
   const github = await publisherFixture(event, 2);
-  expect(await workflowRecovery(github, "marketplace-index.yml", tag, sha, new Set())).toBe(false);
+  expect(await workflowRecovery(github, "marketplace-index.yml", tag, sha, recoveryState())).toBe(false);
   expect((await requests()).filter(row => row.key === "/fixture/rerun/1002")).toHaveLength(1);
 }, 30000);
 
 test("HTTP publisher producer attempt does not reset current attempt-three budget after restart", async () => {
   const github = await publisherFixture("workflow_run", 3);
-  for (let restart = 0; restart < 2; restart++) await expect(workflowRecovery(new HostedGitHub(github.policy, "fixture"), "marketplace-index.yml", tag, sha, new Set())).rejects.toThrow("publisher-checks-retries-exhausted:1002");
+  for (let restart = 0; restart < 2; restart++) await expect(workflowRecovery(new HostedGitHub(github.policy, "fixture"), "marketplace-index.yml", tag, sha, recoveryState())).rejects.toThrow("publisher-checks-retries-exhausted:1002");
   expect((await requests()).some(row => row.key === "/fixture/rerun/1002")).toBe(false);
 }, 30000);
 
 for (const status of ["pending", "requested", "completed"]) test(`HTTP unbound ${status} publisher waits without guessing a new dispatch`, async () => {
   await publisherFixture("workflow_run", 1);
   route(`/repos/${repository}/actions/runs/1002/artifacts?per_page=100&page=1`, {artifacts: []});
-  route(`/repos/${repository}/actions/workflows/marketplace-index.yml/runs?per_page=100&page=1`, {workflow_runs: [{id: 1002, run_attempt: 1, path: ".github/workflows/marketplace-index.yml", event: "workflow_run", head_sha: otherSha, head_branch: "main", display_title: `marketplace-index ${tag}`, status, conclusion: null, repository: {full_name: repository}}]});
+  sequence(`/repos/${repository}/actions/workflows/marketplace-index.yml/runs?per_page=100&page=1`, [
+    {workflow_runs: []},
+    {workflow_runs: [{id: 1002, run_attempt: 1, path: ".github/workflows/marketplace-index.yml", event: "workflow_run", head_sha: otherSha, head_branch: "main", display_title: `marketplace-index ${tag}`, status, conclusion: null, repository: {full_name: repository}}]},
+    {workflow_runs: []},
+    {workflow_runs: []},
+  ]);
   await saveRoutes();
-  expect(await workflowRecovery(new HostedGitHub(policy, "fixture"), "marketplace-index.yml", tag, sha, new Set())).toBe(false);
+  let clock = 0;
+  spyOn(Date, "now").mockImplementation(() => clock);
+  const state = recoveryState();
+  const github = new HostedGitHub(policy, "fixture");
+  for (clock of [0, 45_000, 60_000, 120_000]) expect(await workflowRecovery(github, "marketplace-index.yml", tag, sha, state)).toBe(false);
   expect((await requests()).some(row => row.key.startsWith("/fixture/rerun/"))).toBe(false);
+  expect((await requests()).some(row => row.key.startsWith("/fixture/dispatch/"))).toBe(false);
 }, 30000);
 
 test("HTTP selected successful run cannot borrow another same-SHA run's jobs", async () => {
@@ -488,7 +594,7 @@ for (const corruption of ["job-run", "job-attempt", "job-sha", "job-failure", "r
     route(`/repos/${repository}/actions/runs/1002/attempts/1/jobs?filter=all&per_page=100&page=1`, {jobs: [job]});
   }
   await saveRoutes();
-  await expect(workflowRecovery(github, "marketplace-index.yml", tag, sha, new Set())).rejects.toThrow(corruption === "receipt-sha" ? "publisher-receipt-binding-invalid" : "publisher-prepublish-job-not-successful");
+  await expect(workflowRecovery(github, "marketplace-index.yml", tag, sha, recoveryState())).rejects.toThrow(corruption === "receipt-sha" ? "publisher-receipt-binding-invalid" : "publisher-prepublish-job-not-successful");
   expect((await requests()).some(row => row.key === "/fixture/rerun/1002")).toBe(false);
 }, 30000);
 
