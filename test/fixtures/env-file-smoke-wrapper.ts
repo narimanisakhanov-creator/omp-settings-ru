@@ -6,7 +6,7 @@ import { runInstalledSmoke } from "../../scripts/installed-smoke";
  * only way the sentinel can reach the worker is Bun's own .env loading.
  */
 const [executable, pluginPath, ownedProfile, isolatedCwd] = process.argv.slice(2);
-if (!executable || !pluginPath || !ownedProfile || !isolatedCwd) throw new Error("env-file-smoke-arguments-required");
+if (!executable || !pluginPath || !ownedProfile) throw new Error("env-file-smoke-arguments-required");
 try {
   const receipt = await runInstalledSmoke({ executable, pluginPath, ownedProfile, isolatedCwd, mode: "post-activation", startupOnly: true });
   console.log(JSON.stringify(receipt));

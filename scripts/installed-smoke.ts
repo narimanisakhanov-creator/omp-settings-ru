@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { withOwnedTemp } from "./owned-temp";
 
 export interface InstalledSmokeOptions {
   readonly executable: string;
@@ -293,23 +294,25 @@ export async function runInstalledSmoke(options: InstalledSmokeOptions): Promise
   const pluginPath = resolve(options.pluginPath);
   const contentHash = await canonicalContentHash(pluginPath);
   const executableSha256 = await executableIdentity(options.executable);
-  const home=options.isolatedCwd ?? await mkdtemp(join(tmpdir(),"omp-settings-ru-smoke-"));
-  const environment: Record<string,string> = {};
-  for (const key of ["PATH","PATHEXT","SYSTEMROOT","WINDIR","COMSPEC","TEMP","TMP"]) if(process.env[key])environment[key]=process.env[key]!;
-  Object.assign(environment,{HOME:home,USERPROFILE:home,APPDATA:join(home,"appdata"),LOCALAPPDATA:join(home,"localappdata")});
-  const version=Bun.spawnSync([options.executable,"--version"],{env:environment,stdout:"pipe",stderr:"pipe",timeout:30000});
-  const hostVersion=/^omp\/(\d+\.\d+\.\d+)$/.exec(version.stdout.toString().trim())?.[1];
-  if(version.exitCode!==0||!hostVersion)throw new Error("installed-host-unavailable");
-  const prior=process.env.OMP_SMOKE_PRIVATE_SENTINEL;
-  process.env.OMP_SMOKE_PRIVATE_SENTINEL="must-not-inherit";
-  let result;
-  try {
-    result=Bun.spawnSync([process.execPath,"--no-env-file",resolve(import.meta.dir,"smoke-installed-worker.ts"),options.executable,options.ownedProfile,pluginPath,home,...(options.startupOnly?["--startup-only"]:[])],{env:environment,stdout:"pipe",stderr:"pipe",timeout:180000});
-  } finally {
-    if(prior===undefined)delete process.env.OMP_SMOKE_PRIVATE_SENTINEL;else process.env.OMP_SMOKE_PRIVATE_SENTINEL=prior;
+  function run(home: string): InstalledSmokeReceipt {
+    const environment: Record<string,string> = {};
+    for (const key of ["PATH","PATHEXT","SYSTEMROOT","WINDIR","COMSPEC","TEMP","TMP"]) if(process.env[key])environment[key]=process.env[key]!;
+    Object.assign(environment,{HOME:home,USERPROFILE:home,APPDATA:join(home,"appdata"),LOCALAPPDATA:join(home,"localappdata")});
+    const version=Bun.spawnSync([options.executable,"--version"],{env:environment,stdout:"pipe",stderr:"pipe",timeout:30000});
+    const hostVersion=/^omp\/(\d+\.\d+\.\d+)$/.exec(version.stdout.toString().trim())?.[1];
+    if(version.exitCode!==0||!hostVersion)throw new Error("installed-host-unavailable");
+    const prior=process.env.OMP_SMOKE_PRIVATE_SENTINEL;
+    process.env.OMP_SMOKE_PRIVATE_SENTINEL="must-not-inherit";
+    let result;
+    try {
+      result=Bun.spawnSync([process.execPath,"--no-env-file",resolve(import.meta.dir,"smoke-installed-worker.ts"),options.executable,options.ownedProfile,pluginPath,home,...(options.startupOnly?["--startup-only"]:[])],{env:environment,stdout:"pipe",stderr:"pipe",timeout:180000});
+    } finally {
+      if(prior===undefined)delete process.env.OMP_SMOKE_PRIVATE_SENTINEL;else process.env.OMP_SMOKE_PRIVATE_SENTINEL=prior;
+    }
+    if(result.exitCode!==0)throw new Error("installed-panel-smoke-failed:"+result.stderr.toString().replaceAll(home,"[owned-home]").replaceAll(pluginPath,"[plugin]").slice(-4000));
+    const observed=JSON.parse(result.stdout.toString());
+    if(!(options.startupOnly ? observed.startupPassed : observed.installedPanel)||observed.isolation.ambientCredentialInherited)throw new Error("installed-panel-proof-invalid");
+    return {hostVersion,platform:process.platform,contentHash,executableSha256,pluginPath:"[verified-plugin-artifact]",...observed,passed:true};
   }
-  if(result.exitCode!==0)throw new Error("installed-panel-smoke-failed:"+result.stderr.toString().replaceAll(home,"[owned-home]").replaceAll(pluginPath,"[plugin]").slice(-4000));
-  const observed=JSON.parse(result.stdout.toString());
-  if(!(options.startupOnly ? observed.startupPassed : observed.installedPanel)||observed.isolation.ambientCredentialInherited)throw new Error("installed-panel-proof-invalid");
-  return {hostVersion,platform:process.platform,contentHash,executableSha256,pluginPath:"[verified-plugin-artifact]",...observed,passed:true};
+  return options.isolatedCwd === undefined ? withOwnedTemp("omp-settings-ru-smoke-", run) : run(options.isolatedCwd);
 }

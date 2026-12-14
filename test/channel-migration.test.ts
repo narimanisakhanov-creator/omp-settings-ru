@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { removeOwnedTemp } from "./owned-temp";
+import { removeOwnedTemp } from "../scripts/owned-temp";
 
 const script = join(import.meta.dir, "..", "scripts", "switch-channel.ts");
 
