@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" role="img" aria-labelledby="title" aria-describedby="desc" xml:lang="ru">
+  <title id="title">omp-settings-ru</title>
+  <desc id="desc">Цветная буква π и реплика RU.</desc>
+  <defs>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="7" y1="3" x2="19" y2="29">
+      <stop stop-color="#ff3389"/>
+      <stop offset=".42" stop-color="#994ff6"/>
+      <stop offset=".67" stop-color="#576ef7"/>
+      <stop offset="1" stop-color="#009fc1"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ink)" d="M1 12Q2 3 9 3H28L27 6Q26 8 23 8H18L16.5 20Q16 24.5 19.5 24.5Q22 24.5 23 22H27Q25.5 29 19 29Q10.5 29 11.5 19L13 8H10.5Q10 29 4.5 29Q.5 29 2.5 24Q5 19 5.5 8Q4 8 3 12Z"/>
+  <path fill="#6b55db" d="M19 22V12Q19 10 21 10H29Q31 10 31 12V18Q31 20 29 20H22Z"/>
+  <path fill="#fff" fill-rule="evenodd" d="M20 18V12H22.6Q25 12 25 14Q25 15.3 24 15.8L25 18H23.3L22.4 16.1H21.5V18ZM21.5 13.3V14.8H22.6Q23.5 14.8 23.5 14Q23.5 13.3 22.6 13.3ZM25.5 12H27V15.8Q27 16.7 27.8 16.7Q28.5 16.7 28.5 15.8V12H30V15.8Q30 18.1 27.8 18.1Q25.5 18.1 25.5 15.8Z"/>
+</svg>

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title" aria-describedby="desc" xml:lang="ru">
+  <title id="title">omp-settings-ru</title>
+  <desc id="desc">Знак π с переходом от фуксии к голубому. Над загибом правой ножки — реплика с буквами RU.</desc>
+  <defs>
+    <linearGradient id="ink" gradientUnits="userSpaceOnUse" x1="125" y1="54" x2="306" y2="450">
+      <stop stop-color="#ff3389"/>
+      <stop offset=".18" stop-color="#de40c5"/>
+      <stop offset=".42" stop-color="#994ff6"/>
+      <stop offset=".66" stop-color="#576ef7"/>
+      <stop offset=".85" stop-color="#168ee7"/>
+      <stop offset="1" stop-color="#009fc1"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#ac64e8"/>
+      <stop offset=".55" stop-color="#7570f0"/>
+      <stop offset="1" stop-color="#009fc1"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ink)" d="M16 184C31 101 67 54 156 54H448L432 99C423 124 404 138 373 138H316L295 307C290 350 302 377 333 377C359 377 379 355 388 326H438C425 406 381 458 309 458C240 458 206 410 216 322L237 138H184C177 244 169 339 146 403C133 439 113 458 83 458C56 458 36 440 36 414C36 396 46 379 61 355C86 313 103 226 109 138H106C79 138 62 154 53 184Z"/>
+  <path fill="#151425" stroke="url(#rim)" stroke-width="10" stroke-linejoin="round" d="M329 302V202Q329 170 361 170H463Q495 170 495 202V248Q495 280 463 280H369Z"/>
+  <path fill="#fff" fill-rule="evenodd" d="M353 257V193H382C400 193 409 201 409 215C409 224 405 231 397 235L412 257H392L379 237H370V257ZM370 207V223H382Q392 223 392 215Q392 207 382 207ZM418 193H435V231Q435 243 446 243Q457 243 457 231V193H474V231Q474 258 446 258Q418 258 418 231Z"/>
+</svg>
