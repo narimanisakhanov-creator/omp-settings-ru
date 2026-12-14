@@ -51,7 +51,7 @@ jobs:
         run: bun scripts/maintenance-actions.ts discover
       - name: Record selected candidate ${{ steps.discover.outputs.version }}
         if: always() && steps.discover.outputs.version != ''
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: maintenance-selection-${{ steps.discover.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: maintenance.config.json
@@ -84,7 +84,7 @@ jobs:
           BASE: ${{ needs.discover.outputs.base }}
         run: bun scripts/maintenance-actions.ts prepare --version "$VERSION" --base "$BASE" --output "$RUNNER_TEMP/prepared"
       - id: upload
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: prepared-${{ needs.discover.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/prepared
@@ -111,7 +111,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.prepare.outputs.artifact }}
           path: ${{ runner.temp }}/prepared
@@ -131,7 +131,7 @@ jobs:
         if: failure() && steps.translate.conclusion == 'failure' && steps.translate.outputs.reason == 'model-http-402' && steps.translate.outputs.retryable == 'true' && needs.discover.outputs.version != ''
         run: 'true'
       - id: upload
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: translated-${{ needs.discover.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/prepared
@@ -157,7 +157,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.translate.outputs.artifact }}
           path: ${{ runner.temp }}/candidate
@@ -171,14 +171,14 @@ jobs:
           GIT_COMMITTER_EMAIL: maintenance@users.noreply.github.com
         run: bun scripts/maintenance-actions.ts verify --bundle "$RUNNER_TEMP/candidate"
       - id: upload
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: maintenance-${{ needs.discover.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/candidate
           if-no-files-found: error
           retention-days: 90
       - if: failure()
-        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blocked-verification-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/candidate
@@ -206,7 +206,7 @@ jobs:
         with:
           bun-version: 1.4.4
       - if: needs.discover.outputs.mode == 'prepare'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.verify.outputs.artifact }}
           path: ${{ runner.temp }}/candidate
@@ -242,7 +242,7 @@ jobs:
           OUTCOME_NEEDS: ${{ toJSON(needs) }}
           RETRY_BLOCKED: ${{ inputs.retry_blocked || false }}
         run: bun scripts/maintenance/outcome.ts
-      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.outcome.outputs.upload == 'true'
         with:
           name: maintenance-outcome-${{ github.run_id }}-${{ github.run_attempt }}
