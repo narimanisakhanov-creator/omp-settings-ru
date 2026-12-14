@@ -102,7 +102,7 @@ Worker экспорта реестра требует абсолютный пу�
 
 В логах GitHub Actions ищи `maintenance-diagnostic` в упавшем шаге. События показывают решение discover, подготовку снимков, попытки перевода, проверку кандидата и ход публикации. При `github-read-unavailable` смотри последнее событие GitHub: оно указывает операцию, шаблон маршрута, длительность и HTTP-статус или класс сетевого сбоя, если они доступны. Итоги задач видны в шаге `Write bounded maintenance outcome`. Новые события не содержат ключей, аргументов команд, подписанных ссылок, тел ответов и текстов переводов. Они не меняют правила повторов или публикации.
 
-`scripts/maintenance.ts` — ручной pinned updater, не orchestration path.
+Перед первым ручным обновлением из архива с `README.en.md` обновите исходники инструмента до актуального `main`. Обновлятор из 0.57.0 отклоняет такой архив с `package-unexpected-file` до установки. На штатное обновление через Marketplace это не влияет.
 
 `.github/dependabot.yml` держит `open-pull-requests-limit: 0`, поэтому обновления запиненных actions вносятся руками и `dependabot/*` ветки не появляются.
 
@@ -154,6 +154,12 @@ Runtime-копия, `config.json`, `state.json` и JSONL-журнал живут
 `semanticReview: "disabled"` фиксируется в `candidate.json`, `proof.json` и `src/translations/variant-review.json`: independent reviewer не вызывается, поэтому для новых identity и platform extension нет reviewer verdict, `comparison` и response bytes.
 
 Для новых вариантов строка ревью не создаётся: в режиме `disabled` `verifyVariantReviews` пропускает только `unreviewed-*` для новых вариантов, а остальные проверки сохраняются — строгая схема `variant-review.json`, `translationFieldsHash`, platform/`observedIn` provenance, исторические identity и точные hashes. Исторические строки `independently-confirmed` не переписываются: они сверяются с неизменяемой историей и сохраняют `comparison`, `reviewTask` и `evidence`. Смысловая ошибка нового перевода автоматическим gate не ловится — это принятое ограничение; технические литералы, strict JSON, hashes и native smoke остаются обязательными.
+
+## Сайт и демонстрации
+
+GitHub Pages собирается из `site/` при изменении страниц, ресурсов или данных перевода в `main`. Для локальной сборки выполните `bun scripts/build-site.ts <путь-к-showcase>` из корня проекта. В `dist/site` попадут обе страницы, видео и примеры из последнего поддерживаемого снимка Windows. Динамические описания требуют работающего OMP и в примеры не входят. Не редактируйте `catalog.js` вручную.
+
+Записи интерфейса закреплены тегом `showcase-media-1`, отдельно от выпусков `v*`. Для замены сохраните новые записи под новым тегом и обновите SHA в `.github/workflows/pages.yml` и ссылках README. Существующие теги не перемещайте.
 
 ## Публичные тексты
 

@@ -27,6 +27,7 @@
   "files": [
     "src",
     "README.md",
+    "README.en.md",
     "CONTRIBUTING.md",
     "CHANGELOG.md",
     "LICENSE",
