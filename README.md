@@ -17,6 +17,18 @@
 
 ![Переход с английского на русский в штатной панели Oh My Pi](https://raw.githubusercontent.com/narimanisakhanov-creator/omp-settings-ru/db7fa93810aad795f87c6773b9201a20e5c2764d/showcase/demo.gif)
 
+**Что меняется в `/settings`?** Названия, описания, предупреждения и подписи статических вариантов будут на русском. Вкладки, группы и подсказки навигации останутся на английском. Значения, команды и идентификаторы моделей не меняются.
+
+Сверь `omp --version` с [последним выпуском](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest). [Таблица проверок](#поддерживаемые-версии-omp) относится к исходникам и может опережать Marketplace.
+
+## Если плагин уже установлен
+
+Не ставь вторую копию и не запускай `uninstall`: удаление стирает данные плагина.
+
+- Актуальный каталог Marketplace (`releases/latest/download/marketplace.json`) — [обнови плагин](#обновление).
+- Каталог из ветки `marketplace` — [сначала замени только каталог](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/docs/faq.md#я-добавлял-старый-каталог-из-ветки-marketplace).
+- npm — [перенеси установку с сохранением настроек](CONTRIBUTING.md#переход-на-marketplace).
+
 ## Установка
 
 Для [Oh My Pi](https://github.com/can1357/oh-my-pi) через Marketplace. Выполни в терминале:
@@ -27,8 +39,6 @@ omp plugin install omp-settings-ru@omp-settings-ru
 ```
 
 Начни новую сессию OMP и открой `/settings`. Введи **скорость**: «Скорость генерации» показывает число токенов в секунду, а не ускоряет модель. Уточни запрос до «скорость генерации», чтобы отделить её от темпа озвучивания.
-
-> Уже устанавливал плагин? Не подключай вторую копию. [Замени старый каталог](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/docs/faq.md#я-добавлял-старый-каталог-из-ветки-marketplace) или [перенеси установку с npm](CONTRIBUTING.md#переход-на-marketplace) без `uninstall`: удаление стирает данные плагина.
 
 ## Как свериться с оригиналом
 
@@ -46,7 +56,7 @@ omp plugin install omp-settings-ru@omp-settings-ru
 [Статичные снимки и условия записи](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/docs/screenshots.md)
 </details>
 
-**Это расширение, не форк и не патч OMP.** Переводятся названия, описания, предупреждения и подписи статических вариантов. Вкладки, группы и подсказки навигации остаются английскими. Значения, команды, идентификаторы моделей и обработчики не меняются.
+**Это расширение, не форк и не патч OMP.** Обработчики настроек остаются штатными.
 
 Перевод работает в памяти, без сетевых запросов. Если путь, исходный текст или платформа не совпали с каталогом, строка останется на английском. Marketplace закрепляет тег и полный SHA коммита. [Как это устроено](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/docs/architecture.md) · [Безопасность](SECURITY.md)
 
@@ -67,7 +77,7 @@ omp plugin install omp-settings-ru@omp-settings-ru
 
 ## Обновление
 
-Для ручного обновления выполни команды и начни новую сессию:
+Эти команды — только для актуального каталога Marketplace. Для старого каталога или npm [сначала выбери способ переноса](#если-плагин-уже-установлен). После обновления начни новую сессию.
 
 ```sh
 omp plugin marketplace update omp-settings-ru

@@ -974,7 +974,8 @@ async function draftCommand(args: readonly string[]): Promise<void> {
     ghMutation([
       "release", "create", parsed.tag,
       ...manifest.assets.map(asset => join(assets, asset.name)),
-      "--repo", repository, "--draft", "--verify-tag", "--title", parsed.tag,
+      "--repo", repository, "--draft", "--verify-tag", "--title",
+      `omp-settings-ru ${parsed.tag} — Поиск настроек на русском / Search OMP settings in Russian`,
       "--notes-file", notesFile,
     ]);
   } else if (plan.upload.length > 0) {

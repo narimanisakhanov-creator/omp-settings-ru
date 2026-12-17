@@ -48,6 +48,7 @@
   }
   </script>
   <script src="catalog.js" defer></script>
+  <script defer src="/metrics.js"></script>
   <script src="site.js" defer></script>
 </head>
 <body>
@@ -132,9 +133,24 @@
       </div>
     </section>
 
+    <section class="band split" id="compatibility" aria-labelledby="compatibility-title" tabindex="-1">
+      <div>
+        <h2 id="compatibility-title">Compatibility</h2>
+        <p>Checked in source for Windows, Linux and macOS:</p>
+        <p id="versions" hidden></p>
+      </div>
+      <div>
+        <p>Check your OMP version in the terminal:</p>
+        <div class="command"><code>omp --version</code></div>
+        <p>Compare it with the <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest">latest release</a>. The <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/README.md#поддерживаемые-версии-omp" hreflang="ru">source matrix</a> may be ahead of Marketplace.</p>
+      </div>
+    </section>
+
     <div class="guide band">
       <section id="install" aria-labelledby="install-title" tabindex="-1">
         <h2 id="install-title">Install</h2>
+        <p>In <code>/settings</code>, names, descriptions, warnings and static option labels appear in Russian. Tabs and groups stay in English. Values stay unchanged.</p>
+        <p><a href="#compatibility">Check your OMP version</a>. Using the current Marketplace catalog? <a href="#update">Update the plugin</a>. For the old catalog or npm, <a href="#migration">migrate first</a>. Don’t install a second copy.</p>
         <p>You’ll need <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a> and Git. Run the first two commands in your terminal, one at a time.</p>
         <ol class="steps">
           <li>Add the Marketplace catalog.
@@ -147,7 +163,7 @@
             <div class="command"><code>/settings</code></div>
           </li>
         </ol>
-        <p>Already installed? Don’t load a second copy. <a href="#update">Update the plugin</a> or <a href="#migration">replace the old catalog</a>.</p>
+        <p>Type “скорость генерации” to find the setting that displays tokens per second.</p>
       </section>
       <section id="video" aria-labelledby="video-title" tabindex="-1">
         <h2 id="video-title">Inside <code>/settings</code></h2>
@@ -171,21 +187,9 @@
       </div>
     </section>
 
-    <section class="band split" id="compatibility" aria-labelledby="compatibility-title" tabindex="-1">
-      <div>
-        <h2 id="compatibility-title">Compatibility</h2>
-        <p>Windows, Linux and macOS</p>
-        <p id="versions" hidden></p>
-      </div>
-      <div>
-        <p>Check your OMP version in the terminal:</p>
-        <div class="command"><code>omp --version</code></div>
-        <p>Compare it with the <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest">latest release</a>. The <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/README.md#поддерживаемые-версии-omp" hreflang="ru">compatibility matrix</a> reflects the source branch, which may be ahead of the Marketplace release.</p>
-      </div>
-    </section>
-
     <section class="band" id="update" aria-labelledby="update-title" tabindex="-1">
       <h2 id="update-title">Update</h2>
+      <p>Only for the current Marketplace catalog (<code>releases/latest/download/marketplace.json</code>). For the catalog from the <code>marketplace</code> branch or npm, <a href="#migration">migrate first</a>.</p>
       <div class="columns">
         <div>
           <h3>Just this plugin</h3>
@@ -223,7 +227,7 @@
         </details>
         <details>
           <summary>What if a translation is missing?</summary>
-          <p>Check your <a href="#compatibility">OMP version</a> and installed plugins, then <a href="#update">update the translation</a> and start a new session.</p>
+          <p>Check your <a href="#compatibility">OMP version</a> and installed plugins. For the old catalog or npm, <a href="#migration">migrate first</a>. For the current Marketplace catalog, <a href="#update">update the translation</a> and start a new session.</p>
           <div class="command"><code>omp plugin list --json</code></div>
           <p>Unrecognized paths and changed source text stay in English. In a bug report, include your OMP and plugin versions, operating system and setting name. Don’t post your profile or keys.</p>
         </details>

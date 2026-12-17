@@ -253,7 +253,8 @@ describe("renderTranslationUpdate: новые и обновлённые пере
       after: [entry("composer.predictions", H_PREDICTIONS, "Предсказания композера", [...PLATFORMS])],
       currentSnapshots: snapshots(NEXT, { win32: settings, linux: settings, darwin: settings }),
     }));
-    expect(changelogSection.startsWith(`## ${RELEASE}\n\nOMP ${PREV} → ${NEXT}.\n\n- `)).toBe(true);
+    expect(changelogSection.startsWith(`## ${RELEASE}\n\nOMP ${PREV} → ${NEXT}.`)).toBe(true);
+    expect(changelogSection).toContain("New settings translated: 1");
     expect(changelogSection)
       .toContain("Новые настройки на русском: 1 — Предсказания композера (`composer.predictions`).");
     expect(changelogSection.match(/Новые настройки на русском/g)).toHaveLength(1);
@@ -403,6 +404,21 @@ describe("renderTranslationUpdate: формат сводки", () => {
     const { changelogSection, report } = renderTranslationUpdate(makeInput());
     expect(changelogSection)
       .toContain("Покрытие: 18.8.7 419/419, 18.12.6 419/419.");
+    // GitHub Actions extracts one H2 section, so neither language may start another one.
+    expect(changelogSection.match(/^## /gm)).toHaveLength(1);
+    expect(changelogSection).toContain("No new translations were needed");
+    expect(changelogSection).toContain("Coverage: 18.8.7 419/419, 18.12.6 419/419.");
+    const sections = changelogSection.split(/^### /m).slice(1);
+    expect(sections).toHaveLength(2);
+    for (const section of sections) {
+      expect(section).toContain("releases/latest/download/marketplace.json");
+      expect(section).toContain("omp plugin install omp-settings-ru@omp-settings-ru");
+      expect(section).toContain("omp plugin marketplace update omp-settings-ru");
+      expect(section).toContain("omp plugin upgrade omp-settings-ru@omp-settings-ru");
+      expect(section).toContain("`/settings`");
+    }
+    expect(changelogSection).toContain(`omp-settings-ru-${RELEASE}.tgz`);
+    expect(changelogSection).toContain("SHA256SUMS");
     expect(changelogSection)
       .toContain("(https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.7.1/upgrade-report.md)");
     expect(report).toContain("| 18.8.7 | win32 | 419/419 |");

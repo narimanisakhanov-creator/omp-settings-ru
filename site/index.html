@@ -48,6 +48,7 @@
   }
   </script>
   <script src="catalog.js" defer></script>
+  <script defer src="/metrics.js"></script>
   <script src="site.js" defer></script>
 </head>
 <body>
@@ -132,9 +133,24 @@
       </div>
     </section>
 
+    <section class="band split" id="compatibility" aria-labelledby="compatibility-title" tabindex="-1">
+      <div>
+        <h2 id="compatibility-title">Совместимость</h2>
+        <p>Проверено в исходниках для Windows, Linux и macOS:</p>
+        <p id="versions" hidden></p>
+      </div>
+      <div>
+        <p>Проверь свою версию в терминале:</p>
+        <div class="command"><code>omp --version</code></div>
+        <p>Сверь её с <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest">последним выпуском</a>. <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/README.md#поддерживаемые-версии-omp">Матрица в репозитории</a> может опережать Marketplace.</p>
+      </div>
+    </section>
+
     <div class="guide band">
       <section id="install" aria-labelledby="install-title" tabindex="-1">
         <h2 id="install-title">Установка</h2>
+        <p>В <code>/settings</code> переводятся названия, описания, предупреждения и подписи статических вариантов. Вкладки и группы остаются на английском. Значения не меняются.</p>
+        <p><a href="#compatibility">Проверь версию OMP</a>. Если плагин уже установлен из актуального каталога Marketplace, <a href="#update">обнови его</a>. Для старого каталога или npm <a href="#migration">сначала выполни перенос</a>. Не ставь вторую копию.</p>
         <p>Понадобятся <a href="https://github.com/can1357/oh-my-pi">Oh My Pi</a> и Git. Первые две команды выполни по очереди в терминале.</p>
         <ol class="steps">
           <li>Добавь каталог в Marketplace.
@@ -147,7 +163,7 @@
             <div class="command"><code>/settings</code></div>
           </li>
         </ol>
-        <p>Если плагин уже установлен, не подключай вторую копию. <a href="#update">Обнови плагин</a> или <a href="#migration">замени старый каталог</a>.</p>
+        <p>Введи «скорость генерации» — увидишь настройку показа токенов в секунду.</p>
       </section>
       <section id="video" aria-labelledby="video-title" tabindex="-1">
         <h2 id="video-title">Внутри <code>/settings</code></h2>
@@ -171,21 +187,9 @@
       </div>
     </section>
 
-    <section class="band split" id="compatibility" aria-labelledby="compatibility-title" tabindex="-1">
-      <div>
-        <h2 id="compatibility-title">Совместимость</h2>
-        <p>Windows, Linux и macOS</p>
-        <p id="versions" hidden></p>
-      </div>
-      <div>
-        <p>Проверь свою версию в терминале:</p>
-        <div class="command"><code>omp --version</code></div>
-        <p>Сверь её с <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest">последним выпуском</a>. <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/README.md#поддерживаемые-версии-omp">Матрица в репозитории</a> относится к исходникам и может опережать Marketplace.</p>
-      </div>
-    </section>
-
     <section class="band" id="update" aria-labelledby="update-title" tabindex="-1">
       <h2 id="update-title">Обновление</h2>
+      <p>Только для актуального каталога Marketplace (<code>releases/latest/download/marketplace.json</code>). Для каталога из ветки <code>marketplace</code> или npm <a href="#migration">сначала выполни перенос</a>.</p>
       <div class="columns">
         <div>
           <h3>Только перевод</h3>
@@ -223,7 +227,7 @@
         </details>
         <details>
           <summary>Что делать, если перевода нет?</summary>
-          <p>Проверь <a href="#compatibility">версию OMP</a> и список плагинов, затем <a href="#update">обнови перевод</a> и начни новую сессию.</p>
+          <p>Проверь <a href="#compatibility">версию OMP</a> и список плагинов. Для старого каталога или npm <a href="#migration">сначала выполни перенос</a>. Для актуального каталога Marketplace <a href="#update">обнови перевод</a> и начни новую сессию.</p>
           <div class="command"><code>omp plugin list --json</code></div>
           <p>Если путь неизвестен или оригинал изменился, плагин оставит английский текст. В сообщении об ошибке укажи версии OMP и плагина, ОС и название параметра. Не публикуй профиль или ключи.</p>
         </details>

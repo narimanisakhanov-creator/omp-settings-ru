@@ -3,6 +3,17 @@
   const russian = page === "ru";
   const byId = id => document.getElementById(id);
 
+  function metric(event) {
+    document.dispatchEvent(new CustomEvent("jimmy:metric", { detail: { event } }));
+  }
+
+  let demoStarted = false;
+  function startDemo() {
+    if (demoStarted) return;
+    demoStarted = true;
+    metric("demo_start");
+  }
+
   function enableCopy(command, index) {
     const code = command.querySelector("code");
     code.id = `command-${index}`;
@@ -34,6 +45,7 @@
         return;
       }
       button.textContent = russian ? "Скопировано" : "Copied";
+      if (command.closest("#install") && code.textContent.startsWith("omp plugin ")) metric("install_copy");
       reset = setTimeout(() => { button.textContent = label; }, 2400);
     });
   }
@@ -130,6 +142,8 @@
       showSetting();
     }
 
+    byId("finder").addEventListener("input", startDemo, { once: true });
+    byId("finder").addEventListener("change", startDemo, { once: true });
     query.addEventListener("input", search);
     results.addEventListener("change", showSetting);
     for (const radio of document.querySelectorAll('input[name="view"]')) radio.addEventListener("change", showLanguage);
@@ -151,6 +165,11 @@
     if (location.hash === "#migration") byId("migration").open = true;
   }
 
+  for (const link of document.querySelectorAll('a[href="#install"]')) {
+    link.addEventListener("click", () => metric("install_open"));
+  }
+  for (const link of document.querySelectorAll('a[href="#demo"]')) link.addEventListener("click", startDemo);
+  document.querySelector("video").addEventListener("play", startDemo, { once: true });
   document.querySelectorAll(".command").forEach(enableCopy);
   setupScreenshots();
   revealMigration();

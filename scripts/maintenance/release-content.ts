@@ -414,6 +414,8 @@ export function renderTranslationUpdate(input: ReleaseContentInput): ReleaseCont
       : `${version} ${DISPLAY_PLATFORMS.map((platform, index) => `${platform} ${cells[index]!.complete}/${cells[index]!.total}`).join(", ")}`;
   }).join(", ");
   const reportUrl = `https://github.com/${RELEASE_REPOSITORY}/blob/v${input.releaseVersion}/upgrade-report.md`;
+  const install = `\`omp plugin marketplace add https://github.com/${RELEASE_REPOSITORY}/releases/latest/download/marketplace.json\` → \`omp plugin install omp-settings-ru@omp-settings-ru\``;
+  const update = "`omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`";
 
   const bullets: string[] = [];
   if (createdRows.length > 0) bullets.push(`Новые настройки на русском: ${createdRows.length} — ${summary(createdRows)}.`);
@@ -423,7 +425,31 @@ export function renderTranslationUpdate(input: ReleaseContentInput): ReleaseCont
   if (removed.length > 0) bullets.push(`Больше не доступны в OMP ${input.upstreamVersion}: ${removed.length} ${plural(removed.length, "настройка", "настройки", "настроек")}; исторические переводы сохранены.`);
   bullets.push(`Покрытие: ${coverageText}. [Полный список](${reportUrl}).`);
 
-  const changelogSection = `## ${input.releaseVersion}\n\nOMP ${input.previousHostVersion} → ${input.upstreamVersion}.\n\n${bullets.map(bullet => `- ${bullet}`).join("\n")}`;
+  const changes: string[] = [];
+  if (createdRows.length) changes.push(`New settings translated: ${createdRows.length}.`);
+  if (updatedRows.length) changes.push(`Translations updated: ${updatedRows.length}.`);
+  if (extendedRows.length) changes.push(`Settings translated on additional platforms: ${extendedRows.length}.`);
+  if (!changes.length) changes.push("No new translations were needed for this version.");
+  if (removed.length) changes.push(`Settings removed from OMP ${input.upstreamVersion}: ${removed.length}. Historical translations are retained.`);
+
+  // release.yml extracts a single H2 section. Keep both languages and the file list inside it.
+  const changelogSection = [
+    `## ${input.releaseVersion}`,
+    `OMP ${input.previousHostVersion} → ${input.upstreamVersion}.`,
+    "### RU · Поиск настроек на русском",
+    `Для пользователей Oh My Pi ${input.upstreamVersion}. Проверено по каталогу для Windows, Linux и macOS:`,
+    bullets.map(bullet => `- ${bullet}`).join("\n"),
+    `**Установить из Marketplace:** ${install}`,
+    `**Обновить вместо установки:** ${update}`,
+    "В новой сессии открой `/settings`: названия и описания настроек будут на русском. Вкладки и группы останутся на английском.",
+    "### EN · Search settings in Russian",
+    `For Oh My Pi ${input.upstreamVersion} users. ${changes.join(" ")}`,
+    `Checked against the Windows, Linux and macOS catalogs. Coverage: ${coverageText}. [Full report](${reportUrl}).`,
+    `**Install from Marketplace:** ${install}`,
+    `**Update instead of reinstalling:** ${update}`,
+    "Open `/settings` in a new session: setting names and descriptions appear in Russian. Tabs and groups stay in English.",
+    `**Файлы / Files:** \`marketplace.json\`, \`omp-settings-ru-${input.releaseVersion}.tgz\`, \`SHA256SUMS\`.`,
+  ].join("\n\n");
 
   const table = (header: readonly string[], rows: readonly (readonly string[])[]): readonly string[] => [
     `| ${header.join(" | ")} |`,
