@@ -1,3 +1,10 @@
+## 0.60.0
+
+OMP 19.7.0 → 19.7.1.
+
+- Обновлены переводы изменившихся настроек: 2 — Применять изменения инструментов сразу (`context.applyToolChangesImmediately`), Облачное озвучивание речи (`speech.cloud`).
+- Покрытие: 19.6.1 525/525, 19.7.0 534/534, 19.7.1 534/534. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.60.0/upgrade-report.md).
+
 ## 0.59.0
 
 OMP 19.6.1 → 19.7.0.
