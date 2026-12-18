@@ -87,7 +87,7 @@ describe("candidate translation", () => {
     const result = await translateCandidate({ candidateVersion: snapshot.version, snapshots: [{ ...snapshot, settings }], catalog: empty, request,
       onAccepted: async (messages, reply) => { expect(reply.value).toEqual(valid); accepted.push(messages); } });
     expect(calls).toHaveLength(6);
-    expect(accepted).toEqual([calls[2], calls[5]]);
+    expect(accepted).toEqual([calls[2]!, calls[5]!]);
     const prompts = JSON.stringify(calls);
     expect(prompts).not.toContain("privateKey");
     expect(prompts).not.toContain("privateDraft");
