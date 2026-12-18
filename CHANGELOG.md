@@ -1,3 +1,34 @@
+## 0.62.0
+
+OMP 19.8.0 → 19.8.1.
+
+### RU · Поиск настроек на русском
+
+Для пользователей Oh My Pi 19.8.1. Проверено по каталогу для Windows, Linux и macOS:
+
+- Новые переводы не потребовались: каталог подходит к исходным текстам этой версии.
+- Покрытие: 19.7.1 534/534, 19.8.0 536/536, 19.8.1 536/536. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.62.0/upgrade-report.md).
+
+**Установить из Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Обновить вместо установки:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+В новой сессии открой `/settings`: названия и описания настроек будут на русском. Вкладки и группы останутся на английском.
+
+### EN · Search settings in Russian
+
+For Oh My Pi 19.8.1 users. No new translations were needed for this version.
+
+Checked against the Windows, Linux and macOS catalogs. Coverage: 19.7.1 534/534, 19.8.0 536/536, 19.8.1 536/536. [Full report](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.62.0/upgrade-report.md).
+
+**Install from Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Update instead of reinstalling:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+Open `/settings` in a new session: setting names and descriptions appear in Russian. Tabs and groups stay in English.
+
+**Файлы / Files:** `marketplace.json`, `omp-settings-ru-0.62.0.tgz`, `SHA256SUMS`.
+
 ## 0.61.0
 
 OMP 19.7.1 → 19.8.0.
