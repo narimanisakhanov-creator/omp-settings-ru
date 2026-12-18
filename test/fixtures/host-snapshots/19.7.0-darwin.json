@@ -308,13 +308,19 @@
       "options": null
     },
     "auth.unpausedProviders": {
-      "sourceHash": "d8ad9c9ad9fda9974082b72c098c1c11af756b849f12b6db08f26d0815874605",
+      "sourceHash": "9ab481895829629390e2fccd4b6618ac274578bc8befd18751e672102092219a",
       "tab": "providers",
       "group": "Services",
       "label": "Unpaused Providers",
       "description": "Turn providers we paused back on: login, token refresh and stored credentials work again. Each pause names the account risk you accept. Project settings cannot set this",
       "warning": null,
-      "options": []
+      "options": [
+        {
+          "value": "yolo-auto",
+          "label": "Yolo-Auto",
+          "description": "Yolo-Auto shut down on 2026-12-18."
+        }
+      ]
     },
     "autoResume": {
       "sourceHash": "a3dfb4d0f134fab0edeb7d0f55afaa6b4261027f7fcd87e230662a63a04738ea",

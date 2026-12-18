@@ -43,20 +43,19 @@ function assertPreserved(source: string, translation: string, path: string): voi
 const identityKey = (path: string, sourceHash: string) => `${path}\0${sourceHash}`;
 
 // Reviewed display text only. The live source still supplies the schema and all provenance.
-const reviewedTranslations = new Map<string, TranslationBody>([
-  [identityKey("auth.unpausedProviders", "9ab481895829629390e2fccd4b6618ac274578bc8befd18751e672102092219a"), {
-    label: "Провайдеры с возобновлённой работой",
-    description: "Снова включить провайдеров, работу которых мы приостановили: вход, обновление токенов и сохранённые учётные данные снова будут работать. Для каждой приостановки указан риск для аккаунта, который вы принимаете. Этот параметр нельзя задать в настройках проекта.",
-    options: { "yolo-auto": { label: "Yolo-Auto", description: "Yolo-Auto прекратил работу 2026-12-18." } },
+const reviewedTranslations = new Map<string, Readonly<Record<string, TranslationBody>>>([
+  ["ddecbebdf18e270fc7a33cda298934a4132edff63b36578ec073312e4f82016c", {
+    "providers.stencilDeltaTunnel": {
+      label: "Дельта-туннель Stencil",
+      description: "Отправлять запросы omp pass через одно соединение WebSocket на сессию, передавая только изменения с момента предыдущего запроса. Если сервер отклоняет соединение, использовать HTTP.",
+    },
   }],
-  [identityKey("providers.stencilDeltaTunnel", "ddecbebdf18e270fc7a33cda298934a4132edff63b36578ec073312e4f82016c"), {
-    label: "Дельта-туннель Stencil",
-    description: "Отправлять запросы omp pass через одно соединение WebSocket на сессию, передавая только изменения с момента предыдущего запроса. Если сервер отклоняет соединение, использовать HTTP.",
-  }],
-  [identityKey("spotlight.model", "6a31f976a8ff42ebe909406b9abd2210386c2406737d27164ed8b27a23f4bb4e"), {
-    label: "Модель Spotlight",
-    description: "Модель, которую Spotlight использует для ранжирования. Для собственной конечной точки укажите ID модели в spotlight.model.",
-    options: { "whiskers-latest": { label: "whiskers-latest" }, "whiskers-1.0.0": { label: "whiskers-1.0.0" } },
+  ["6a31f976a8ff42ebe909406b9abd2210386c2406737d27164ed8b27a23f4bb4e", {
+    "spotlight.model": {
+      label: "Модель Spotlight",
+      description: "Модель, которую Spotlight использует для ранжирования. Для собственной конечной точки укажите ID модели в spotlight.model.",
+      options: { "whiskers-latest": { label: "whiskers-latest" }, "whiskers-1.0.0": { label: "whiskers-1.0.0" } },
+    },
   }],
 ]);
 
@@ -152,9 +151,9 @@ export async function translateCandidate(input: TranslationInput): Promise<Trans
     let variant = previous;
     let body: TranslationBody | undefined;
     if (!previous) {
-      const reviewed = reviewedTranslations.get(identityKey(item.path, item.sourceHash));
-      if (reviewed) {
-        body = strictBody(reviewed, item.source, item.path);
+      const reviewed = reviewedTranslations.get(item.sourceHash);
+      if (reviewed && Object.hasOwn(reviewed, item.path)) {
+        body = strictBody(reviewed[item.path], item.source, item.path);
       } else {
         let messages = translationMessages(item.path, item.source, glossary, priorPathVariant);
         let translated = await input.request(messages);

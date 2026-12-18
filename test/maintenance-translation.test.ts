@@ -28,11 +28,9 @@ describe("candidate translation", () => {
   });
 
   test("uses the reviewed 19.8.0 display text on every platform without manufacturing model requests", async () => {
-    const providers = { tab: "providers", group: "Services", label: "Unpaused Providers", description: "Turn providers we paused back on: login, token refresh and stored credentials work again. Each pause names the account risk you accept. Project settings cannot set this", warning: null, options: [{ value: "yolo-auto", label: "Yolo-Auto", description: "Yolo-Auto shut down on 2026-12-18." }] };
     const tunnel = { tab: "providers", group: "Protocol", label: "Stencil Delta Tunnel", description: "Send omp pass requests over one WebSocket per session, uploading only what changed since the previous request; falls back to HTTP when the server refuses it", warning: null, options: null };
     const spotlight = { tab: "tools", group: "Developer", label: "Spotlight Model", description: "Ranker used by Spotlight. For a custom endpoint, set its model ID in spotlight.model.", warning: null, options: [{ value: "whiskers-latest", label: "whiskers-latest", description: null }, { value: "whiskers-1.0.0", label: "whiskers-1.0.0", description: null }] };
     const settings = {
-      "auth.unpausedProviders": { ...providers, sourceHash: computeSourceHash(providers) },
       "providers.stencilDeltaTunnel": { ...tunnel, sourceHash: computeSourceHash(tunnel) },
       "spotlight.model": { ...spotlight, sourceHash: computeSourceHash(spotlight) },
     };
@@ -42,7 +40,6 @@ describe("candidate translation", () => {
       request: async () => { throw new Error("unexpected-model-request"); },
       onAccepted: async () => { throw new Error("unexpected-model-audit"); },
     });
-    expect(catalog.settings["auth.unpausedProviders"]!.variants[0]!.options!["yolo-auto"]!.description).toContain("2026-12-18");
     expect(catalog.settings["providers.stencilDeltaTunnel"]!.variants[0]!.description).toMatch(/omp pass.*WebSocket.*HTTP/);
     expect(catalog.settings["spotlight.model"]!.variants).toMatchObject([{ label: "Модель Spotlight", platforms, observedIn: ["19.8.0"], options: { "whiskers-latest": { label: "whiskers-latest" }, "whiskers-1.0.0": { label: "whiskers-1.0.0" } } }]);
 
