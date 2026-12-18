@@ -1,0 +1,56 @@
+name: upstream-tick
+on:
+  schedule:
+    - cron: '3,13,23,33,43,53 * * * *'
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: upstream-tick
+  cancel-in-progress: false
+jobs:
+  tick:
+    if: github.ref == 'refs/heads/main' && vars.MAINTENANCE_PAUSED != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Dispatch only when npm has moved and the controller is idle
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TICK: ${{ github.event.schedule }}
+        run: |
+          set -euo pipefail
+          root="repos/$GITHUB_REPOSITORY"
+          base=$(gh api "$root/commits/main" --jq .sha)
+          [[ $base =~ ^[a-f0-9]{40}$ ]] || exit 1
+          manifest=$(gh api "$root/contents/package.json?ref=$base" -H 'Accept: application/vnd.github.raw+json')
+          pin=$(jq -er '.devDependencies["@oh-my-pi/pi-coding-agent"]' <<< "$manifest")
+          registry='https://registry.npmjs.org/@oh-my-pi%2fpi-coding-agent'
+          if [[ $TICK == '17 * * * *' || $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
+            tag=$(gh api "$root/releases/latest" --jq .tag_name)
+            expected=$(jq -er '.version' <<< "$manifest")
+            if [[ $tag == "v$expected" ]]; then
+              active=$(gh api "$root/contents/test/fixtures/host-snapshots/supported-hosts.json?ref=$base" -H 'Accept: application/vnd.github.raw+json' | jq -er '.versions[].version' | sort -V)
+              window=$(curl -fsS --max-time 20 --retry 2 -H 'Accept: application/vnd.npm.install-v1+json' "$registry" | jq -er '.versions | keys[] | select(test("^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))' | sort -V | tail -3)
+              if [[ $active == "$window" && $pin == "${window##*$'\n'}" ]]; then echo 'Window current'; exit 0; fi
+            fi
+          else
+            latest=$(curl -fsS --max-time 20 --retry 2 "$registry/latest" | jq -er '.version')
+            [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+            echo "npm=$latest main=$pin"
+            if [[ $latest == "$pin" ]]; then exit 0; fi
+          fi
+          runs=$(gh api "$root/actions/workflows/upstream-watch.yml/runs?branch=main&per_page=100")
+          if jq -e 'any(.workflow_runs[]; .status != "completed")' <<< "$runs" >/dev/null; then echo 'Controller active'; exit 0; fi
+          # A new base after a merge must not inherit the previous version's cooldown.
+          delay=$(jq -er --arg base "$base" '
+            [.workflow_runs[] | select(.head_sha == $base)] as $same |
+            if ($same | length) == 0 or $same[0].conclusion == "success" then 0 else
+              (if ([$same[] | select(.conclusion == "failure")] | length) >= 3 then 86400 else 3600 end)
+              - (now - ($same[0].updated_at | fromdateiso8601) | floor) end' <<< "$runs")
+          if (( delay > 0 )); then echo 'Controller cooldown'; exit 0; fi
+          gh workflow run upstream-watch.yml --repo "$GITHUB_REPOSITORY" --ref main

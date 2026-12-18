@@ -1,7 +1,5 @@
 name: upstream-watch
 on:
-  schedule:
-    - cron: '17 6 * * *'
   workflow_dispatch:
     inputs:
       version:
@@ -248,3 +246,18 @@ jobs:
           name: maintenance-outcome-${{ github.run_id }}-${{ github.run_attempt }}
           path: maintenance-outcome.json
           retention-days: 90
+  continue-queue:
+    needs: [publish, outcome]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      vars.MAINTENANCE_PAUSED != 'true' && needs.outcome.result == 'success' &&
+      needs.publish.result == 'success' && needs.publish.outputs.outcome == 'released'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Check the remaining window against the new main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run upstream-watch.yml --repo "$GITHUB_REPOSITORY" --ref main

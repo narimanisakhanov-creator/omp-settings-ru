@@ -18,7 +18,8 @@ const [root] = process.argv.slice(2); const config=JSON.parse(readFileSync(join(
 const {repository,base,head,merge,identity,policy,names,mode}=config;
 const bare=join(root,"origin.git");
 function git(...args){const p=Bun.spawnSync(["git",...args],{cwd:bare,stdout:"pipe",stderr:"pipe"});if(p.exitCode)throw new Error(p.stderr.toString());return p.stdout.toString().trim();}
-let draft=mode==="draft"||mode==="manual-draft"||mode==="manual-advanced";let published=!draft;let workflowFailed=draft;let reruns=0;
+let workflowFailed=mode==="draft"||mode==="manual-draft"||mode==="manual-advanced";
+let draft=workflowFailed||mode==="prepublish-in-progress"||mode==="published-before-runs"||mode==="publisher-without-proof";let published=!draft;let reruns=0;
 function save(){writeFileSync(join(root,"state.json"),JSON.stringify({draft,published,reruns}));}save();
 const catalog=JSON.stringify({name:"omp-settings-ru",owner:{name:"narimanisakhanov-creator"},plugins:[{name:"omp-settings-ru",description:"Fixture",version:"0.6.0",source:{source:"github",repo:repository,ref:"v0.6.0",sha:merge}}]});
 const archive="real fixture archive bytes";const digest=value=>Bun.CryptoHasher.hash("sha256",value,"hex");const sums=digest(archive)+"  omp-settings-ru-0.6.0.tgz\\n";
@@ -47,17 +48,26 @@ if(path.endsWith("/releases/download/v0.6.0/omp-settings-ru-0.6.0.tgz"))return n
 if(path.endsWith("/releases/download/v0.6.0/SHA256SUMS"))return new Response(sums);
 if(path.endsWith("/releases/latest/download/marketplace.json"))return new Response(catalog);
 if(path===api+"/actions/workflows/release.yml/runs")return reply({workflow_runs:[{id:1001,run_attempt:1,path:".github/workflows/release.yml",event:"push",head_sha:merge,head_branch:"v0.6.0",status:"completed",conclusion:"success",repository:{full_name:repository}}]});
-const publisher={id:1002,run_attempt:1,path:".github/workflows/marketplace-index.yml",event:(mode==="manual-draft"||mode==="manual-advanced")?"workflow_dispatch":"workflow_run",head_sha:mode==="manual-draft"?merge:base,head_branch:"main",display_title:"marketplace-index v0.6.0",status:"completed",conclusion:workflowFailed?"failure":"success",repository:{full_name:repository}};
-if(path===api+"/actions/workflows/marketplace-index.yml/runs")return reply({workflow_runs:[publisher]});
+const uploading=mode==="prepublish-in-progress"&&draft;
+const publisher={id:1002,run_attempt:1,path:".github/workflows/marketplace-index.yml",event:(mode==="manual-draft"||mode==="manual-advanced")?"workflow_dispatch":"workflow_run",head_sha:mode==="manual-draft"?merge:base,head_branch:"main",display_title:"marketplace-index v0.6.0",status:uploading?"in_progress":"completed",conclusion:uploading?null:workflowFailed?"failure":"success",repository:{full_name:repository}};
+if(path===api+"/actions/workflows/marketplace-index.yml/runs"){
+  if(mode==="published-before-runs"){draft=false;published=true;save();}
+  return reply({workflow_runs:[publisher]});
+}
 if(path===api+"/actions/runs/1002/attempts/1")return reply(publisher);
-if(path===api+"/actions/runs/1002/attempts/1/jobs")return reply({jobs:[{id:3002,run_id:1002,run_attempt:1,head_sha:publisher.head_sha,name:"prepublish",status:"completed",conclusion:"success"}]});
+if(path===api+"/actions/runs/1002/attempts/1/jobs"){
+  const job={id:3002,run_id:1002,run_attempt:1,head_sha:publisher.head_sha,name:"prepublish",status:uploading?"in_progress":"completed",conclusion:uploading?null:"success"};
+  // Promotion finishes between this snapshot and the next publication poll, without a rerun.
+  if(uploading){draft=false;published=true;save();}
+  return reply({jobs:[job]});
+}
 if(path===api+"/actions/runs/1001/attempts/1")return reply({id:1001,run_attempt:1,path:".github/workflows/release.yml",event:"push",head_sha:merge,head_branch:"v0.6.0",status:"completed",conclusion:"success",repository:{full_name:repository}});
 if(path===api+"/actions/runs/1002/artifacts")return reply({artifacts:[{id:2002,name:"prepublish-v0.6.0-1002-1",expired:false,size_in_bytes:1000,workflow_run:{id:1002,head_sha:publisher.head_sha}}]});
 if(path==="/fixture/receipt")return reply({schemaVersion:1,repository,tag:"v0.6.0",version:"0.6.0",tagSha:merge,releaseState:"draft",releaseRunId:"1001",releaseRunAttempt:"1",checkRunId:"501",catalogSha256:digest(catalog),archiveSha256:digest(archive),sumsSha256:digest(sums),hostVersion:"18.9.0",smoke:"distribution-smoke",smokePassed:true});
 if(path==="/fixture/rerun"&&request.method==="POST"){reruns++;workflowFailed=false;draft=false;published=true;save();return reply({ok:true});}
 return new Response("HTTP 404",{status:404});}});console.log(server.port);
 `;
-export async function recoveryFixture(mode: "merge-without-tag" | "draft" | "manual-draft" | "manual-advanced" | "published", options: { main?: "ahead" | "diverged" } = {}) {
+export async function recoveryFixture(mode: "merge-without-tag" | "draft" | "manual-draft" | "manual-advanced" | "prepublish-in-progress" | "published-before-runs" | "publisher-without-proof" | "published", options: { main?: "ahead" | "diverged" } = {}) {
   const root = await mkdtemp(join(tmpdir(), "omp-hosted-recovery-")); const repo = join(root, "repo"); const bare = join(root, "origin.git"); await mkdir(repo);
   git(repo, "init", "-b", "main"); await writeFile(join(repo, "package.json"), JSON.stringify({ version: "0.5.0", packageManager: `bun@${Bun.version}`, peerDependencies: { "@oh-my-pi/pi-coding-agent": "18.9.0", "@oh-my-pi/pi-utils": "18.9.0" }, devDependencies: { "@oh-my-pi/pi-coding-agent": "18.9.0", "@oh-my-pi/pi-natives": "18.9.0", "@oh-my-pi/pi-tui": "18.9.0", "@oh-my-pi/pi-utils": "18.9.0", "omp-host-1890": "npm:@oh-my-pi/pi-coding-agent@18.9.0" } })); await writeFile(join(repo, "supported.json"), "base"); git(repo, "add", "."); git(repo, "commit", "-m", "base"); const base = git(repo, "rev-parse", "HEAD");
   await mkdir(join(repo, SNAPSHOT_DIR), { recursive: true });

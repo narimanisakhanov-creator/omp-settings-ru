@@ -573,7 +573,7 @@ test("fresh translation CLI writes strict catalog without invoking a semantic re
     expect(await invalid.exited).not.toBe(0);
     expect(invalidStderr).toBe("translate-failed:translate:translation-response-fields\n");
     expect(invalidStderr).not.toContain("fixture"); expect(invalidStderr).not.toContain("private-response");
-    expect(count).toBe(2);
+    expect(count).toBe(4);
     expect(await Bun.file(join(bundle, "data/src/translations/ru-catalog.json")).text()).toBe(original);
     let httpFailure = false;
     await writeFile(join(bundle, "data/src/translations/ru-catalog.json"), original);
@@ -588,7 +588,7 @@ test("fresh translation CLI writes strict catalog without invoking a semantic re
   } finally { server.stop(true); }
 }, 30000);
 
-test("translation CLI repairs literal drift once without publishing rejected drafts", async () => {
+test("translation CLI repairs literal drift within three attempts without publishing rejected drafts", async () => {
   const root = await directory(); const bundle = join(root, "artifact"); await mkdir(join(bundle, "data/src/translations"), { recursive: true });
   await writeFile(join(root, "maintenance.config.json"), JSON.stringify(rawPolicy));
   const base = "a".repeat(40);
@@ -632,12 +632,12 @@ test("translation CLI repairs literal drift once without publishing rejected dra
     await writeFile(join(bundle, "input.json"), JSON.stringify({ snapshots })); await writeBundleManifest(bundle, manifest(base));
     const failed = Bun.spawn([process.execPath, cli, "translate", "--bundle", bundle], { cwd: root, env: environment, stdout: "pipe", stderr: "pipe" });
     expect(await new Response(failed.stderr).text()).toBe("translate-failed:translate:translation-technical-literal-mismatch\n");
-    expect(await failed.exited).not.toBe(0); expect(requests).toHaveLength(2);
+    expect(await failed.exited).not.toBe(0); expect(requests).toHaveLength(3);
     expect(await Bun.file(join(bundle, "data/src/translations/ru-catalog.json")).text()).toBe(original);
   } finally { server.stop(true); }
 }, 30000);
 
-for (const mode of ["merge-without-tag", "draft", "manual-draft", "manual-advanced", "published"] as const) test(`recovery ${mode} preserves exact bare refs and confirms catalog without duplicate effects`, async () => {
+for (const mode of ["merge-without-tag", "draft", "manual-draft", "manual-advanced", "prepublish-in-progress", "published-before-runs", "publisher-without-proof", "published"] as const) test(`recovery ${mode} ${mode === "publisher-without-proof" ? "fails at the original deadline" : "preserves exact bare refs and confirms catalog without duplicate effects"}`, async () => {
   const fixture = await recoveryFixture(mode);
   const spawn = Bun.spawn; const spawnSync = Bun.spawnSync; const actualFetch = globalThis.fetch; const sleep = Bun.sleep;
   spyOn(Bun, "spawn").mockImplementation(((command: string[], options: object) => command[0] === "gh" ? spawn([process.execPath, fixture.transport, ...command.slice(1)], options) : spawn(command, options)) as typeof Bun.spawn);
@@ -647,13 +647,27 @@ for (const mode of ["merge-without-tag", "draft", "manual-draft", "manual-advanc
     if (url.hostname !== "github.com") throw new Error("fixture-refuses-live-fetch");
     return actualFetch(fixture.origin + url.pathname + url.search, init);
   }) as typeof fetch);
-  spyOn(Bun, "sleep").mockImplementation((() => sleep(1)) as typeof Bun.sleep);
   try {
+    if (mode === "publisher-without-proof") {
+      let clock = 0;
+      spyOn(Date, "now").mockImplementation(() => clock);
+      spyOn(Bun, "sleep").mockImplementation(((ms: number) => { clock += ms; return Promise.resolve(); }) as typeof Bun.sleep);
+      const policy = {...fixture.policy, deadlinesMs: {...fixture.policy.deadlinesMs, release: 20_000}};
+      await expect(finalizeCandidate(fixture.repo, "18.9.0", new HostedGitHub(policy, "fixture-token"))).rejects.toThrow("publisher-success-without-published-proof");
+      expect(clock).toBe(20_000);
+      const trace = (await readFile(join(fixture.root, "requests.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line) as { method: string; path: string });
+      const afterPublisher = trace.slice(trace.findIndex(row => row.path.endsWith("/workflows/marketplace-index.yml/runs")) + 1);
+      expect(afterPublisher.some(row => row.path.endsWith("/releases"))).toBe(true);
+      expect(afterPublisher.every(row => row.method === "GET")).toBe(true);
+      return;
+    }
+    spyOn(Bun, "sleep").mockImplementation((() => sleep(1)) as typeof Bun.sleep);
     expect(await finalizeCandidate(fixture.repo, "18.9.0", new HostedGitHub(fixture.policy, "fixture-token"))).toBe("released");
     expect(fixture.git("rev-parse", "refs/heads/main")).toBe(fixture.merge);
     expect(fixture.git("rev-parse", "refs/tags/v0.6.0")).toBe(fixture.merge);
     expect(fixture.git("for-each-ref", "--format=%(refname)", "refs/heads/upgrade/")).toBe("");
     const before = await readFile(join(fixture.root, "requests.jsonl"), "utf8");
+    expect(before).toContain("/releases/latest/download/marketplace.json");
     expect(await finalizeCandidate(fixture.repo, "18.9.0", new HostedGitHub(fixture.policy, "fixture-token"))).toBe("released");
     const after = (await readFile(join(fixture.root, "requests.jsonl"), "utf8")).slice(before.length).trim().split("\n").map(line => JSON.parse(line) as { method: string });
     expect(after.every(row => row.method === "GET")).toBe(true);

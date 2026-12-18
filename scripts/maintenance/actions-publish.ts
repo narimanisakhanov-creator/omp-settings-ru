@@ -66,10 +66,22 @@ async function waitChecks(github: HostedGitHub, sha: string, versions: readonly 
 type PublicationWorkflow = "release.yml" | "marketplace-index.yml";
 // One finalization of one tag/SHA. Each workflow gets its own earliest dispatch time;
 // once observed or dispatched, a transiently empty listing must not start another run.
-type RecoveryState = { deadline: number; reruns: Set<string> } & Partial<Record<PublicationWorkflow, number | "handled">>;
+type RecoveryState = {
+  deadline: number;
+  reruns: Set<string>;
+  pendingPublishers?: Map<string, { artifactId: number; jobId: number; headSha: string }>;
+  publisherSucceeded?: boolean;
+} & Partial<Record<PublicationWorkflow, number | "handled">>;
 const triggerGraceMs = 60_000;
 
+function publisherActive(row: Record<string, unknown> | undefined): boolean {
+  if (row?.conclusion !== null) return false;
+  const status = row.status;
+  return status === "queued" || status === "in_progress" || status === "waiting" || status === "pending" || status === "requested";
+}
+
 export async function workflowRecovery(github: HostedGitHub, path: PublicationWorkflow, tag: string, sha: string, state: RecoveryState): Promise<boolean> {
+  if (state.publisherSucceeded) return false;
   const root = `repos/${github.policy.repository}`;
   const query = path === "release.yml" ? `head_sha=${sha}` : "";
   diagnostic("workflow-recovery", { stage: "read-runs", workflow: path === "release.yml" ? "release" : "marketplace" });
@@ -87,7 +99,10 @@ export async function workflowRecovery(github: HostedGitHub, path: PublicationWo
       diagnostic("workflow-recovery", { stage: "validate-artifact", workflow: "marketplace" });
       const attempt = parsePrepublishArtifactName(String(artifact.name), tag, origin.id);
       if (Number(attempt) > Number(origin.attempt)) throw new Error("publisher-artifact-attempt-invalid");
-      parseArtifact(artifact, { name: String(artifact.name), id: Number(artifact.id), runId: origin.id, headSha: origin.headSha });
+      const proof = parseArtifact(artifact, { name: String(artifact.name), id: Number(artifact.id), runId: origin.id, headSha: origin.headSha });
+      const key = `${origin.id}:${attempt}`;
+      const pending = state.pendingPublishers?.get(key);
+      if (pending && (pending.artifactId !== proof.id || pending.headSha !== origin.headSha)) throw new Error("publisher-artifact-origin-invalid");
       const producer = asRecord(await github.api(`${root}/actions/runs/${origin.id}/attempts/${attempt}`));
       const producerOrigin = parseMarketplaceRunOrigin(producer, { repository: github.policy.repository });
       if (producerOrigin.id !== origin.id || producerOrigin.attempt !== attempt || producerOrigin.event !== origin.event
@@ -97,7 +112,16 @@ export async function workflowRecovery(github: HostedGitHub, path: PublicationWo
         && String(job.run_attempt) === attempt && job.head_sha === origin.headSha);
       const producerJob = prepublish[0];
       if (prepublish.length !== 1 || typeof producerJob?.id !== "number" || !Number.isSafeInteger(producerJob.id) || producerJob.id <= 0
-        || producerJob.status !== "completed" || producerJob.conclusion !== "success") throw new Error("publisher-prepublish-job-not-successful");
+        || (pending && pending.jobId !== producerJob.id)) throw new Error("publisher-prepublish-job-not-successful");
+      // An upload may be visible before the job finishes. Pin its producer through promotion:
+      // a listing gap must not send an older failed publisher back to work.
+      if (attempt === origin.attempt && publisherActive(producerJob) && publisherActive(producer) && publisherActive(run)) {
+        if (!pending) (state.pendingPublishers ??= new Map()).set(key, { artifactId: proof.id, jobId: producerJob.id, headSha: origin.headSha });
+        state[path] = "handled";
+        diagnostic("workflow-recovery", { stage: "await-prepublish", workflow: "marketplace", runId: origin.id, attempt });
+        continue;
+      }
+      if (producerJob.status !== "completed" || producerJob.conclusion !== "success") throw new Error("publisher-prepublish-job-not-successful");
       const directory = await mkdtemp(join(tmpdir(), "omp-prepublish-proof-"));
       try {
         await github.command(["run", "download", origin.id, "--repo", github.policy.repository, "--name", String(artifact.name), "--dir", directory]);
@@ -110,9 +134,9 @@ export async function workflowRecovery(github: HostedGitHub, path: PublicationWo
           || release.status !== "completed" || release.conclusion !== "success") throw new Error("publisher-receipt-release-invalid");
       } finally { await rm(directory, { recursive: true, force: true }); }
       tagBound.add(origin.id);
+      if (pending && run.status === "completed") state.pendingPublishers?.delete(key);
     }
-    // A title is only a deduplication hint. Missing proof is never permission to replace
-    // a possibly related run with a fresh dispatch and thereby reset its durable budget.
+    // A title is only a deduplication hint, never publication proof.
     const sameTitle = run.display_title === `marketplace-index ${tag}`;
     if (sameTitle) state[path] = "handled";
     if (!tagBound.has(origin.id) && (sameTitle || artifacts.length === 0)) {
@@ -120,6 +144,7 @@ export async function workflowRecovery(github: HostedGitHub, path: PublicationWo
       newestUnknownRun = Math.max(newestUnknownRun, Number(origin.id));
     }
   }
+  if (path === "marketplace-index.yml" && state.pendingPublishers?.size) return false;
   const runs = listed.filter(run => {
     if (run.path !== `.github/workflows/${path}` || asRecord(run.repository)?.full_name !== github.policy.repository || !["push", "workflow_dispatch", "workflow_run"].includes(String(run.event))) return false;
     if (path === "release.yml") return run.head_sha === sha && run.head_branch === tag;
@@ -162,7 +187,12 @@ export async function workflowRecovery(github: HostedGitHub, path: PublicationWo
     }
     return false;
   }
-  if (path === "marketplace-index.yml") throw new Error("publisher-success-without-published-proof");
+  if (path === "marketplace-index.yml") {
+    // The draft snapshot predates this run lookup. Only a fresh public proof can finish now.
+    state.publisherSucceeded = true;
+    diagnostic("workflow-recovery", { stage: "await-published-proof", workflow: "marketplace" });
+    return false;
+  }
   diagnostic("workflow-recovery", { stage: "release-run-success", workflow: "release" });
   return true;
 }
@@ -272,14 +302,19 @@ export async function finalizeCandidate(checkout: string, version: string, githu
       diagnostic("finalize", { stage: "released", tag });
       return "released";
     }
-    diagnostic("finalize", { stage: "recover-publication", tag });
     if (proof.kind === "blocked") throw new Error(proof.reason);
-    const release = await github.checks.releaseState(tag);
-    const releaseReady = await workflowRecovery(github, "release.yml", tag, mergeSha, recovery);
-    if (release?.draft && release.assets.length >= 3 && releaseReady) await workflowRecovery(github, "marketplace-index.yml", tag, mergeSha, recovery);
+    if (!recovery.publisherSucceeded) {
+      diagnostic("finalize", { stage: "recover-publication", tag });
+      const release = await github.checks.releaseState(tag);
+      if (!release || release.draft) {
+        const releaseReady = await workflowRecovery(github, "release.yml", tag, mergeSha, recovery);
+        if (release && release.assets.length >= 3 && releaseReady) await workflowRecovery(github, "marketplace-index.yml", tag, mergeSha, recovery);
+        if (recovery.publisherSucceeded) continue; // One immediate recheck, then normal bounded polling.
+      }
+    }
     const remaining = deadline - Date.now();
     if (remaining > 0) await Bun.sleep(Math.min(15_000, remaining));
   }
   diagnostic("finalize", { stage: "publication-timeout", tag });
-  throw new Error("release-publication-timeout");
+  throw new Error(recovery.publisherSucceeded ? "publisher-success-without-published-proof" : "release-publication-timeout");
 }

@@ -528,15 +528,22 @@ test("HTTP failed tag push immediately reruns failed jobs only once for the obse
   expect((await requests()).filter(row => row.key === "/fixture/rerun/1001")).toHaveLength(1);
 }, 30000);
 
+const publisherRuns = `/repos/${repository}/actions/workflows/marketplace-index.yml/runs?per_page=100&page=1`;
+const publisherAttempt = `/repos/${repository}/actions/runs/1002/attempts/1`;
+const publisherJobs = `${publisherAttempt}/jobs?filter=all&per_page=100&page=1`;
+const activePublisher = {id: 1002, run_attempt: 1, path: ".github/workflows/marketplace-index.yml", event: "workflow_run",
+  head_sha: otherSha, head_branch: "main", status: "in_progress", conclusion: null, repository: {full_name: repository}};
+const activePrepublish = {id: 3002, run_id: 1002, run_attempt: 1, head_sha: otherSha, name: "prepublish", status: "in_progress", conclusion: null};
+const publisherReceipt = {schemaVersion: 1, repository, tag, version: "0.6.0", tagSha: sha, releaseState: "draft", releaseRunId: "1001", releaseRunAttempt: "1", checkRunId: "501", catalogSha256: "c".repeat(64), archiveSha256: "d".repeat(64), sumsSha256: "e".repeat(64), hostVersion: "18.8.7", smoke: "distribution-smoke", smokePassed: true};
+
 async function publisherFixture(event: "workflow_dispatch" | "workflow_run", attempt: number) {
   await fixture();
-  const run = {id: 1002, run_attempt: attempt, path: ".github/workflows/marketplace-index.yml", event,
-    head_sha: otherSha, head_branch: "main", display_title: `marketplace-index ${tag}`, status: "completed", conclusion: "failure", repository: {full_name: repository}};
-  route(`/repos/${repository}/actions/workflows/marketplace-index.yml/runs?per_page=100&page=1`, {workflow_runs: [run]});
+  const run = {...activePublisher, run_attempt: attempt, event, display_title: `marketplace-index ${tag}`, status: "completed", conclusion: "failure"};
+  route(publisherRuns, {workflow_runs: [run]});
   route(`/repos/${repository}/actions/runs/1002/artifacts?per_page=100&page=1`, {artifacts: [{id: 2002, name: `prepublish-${tag}-1002-1`, expired: false, size_in_bytes: 1000, workflow_run: {id: 1002, head_sha: otherSha}}]});
-  route(`/repos/${repository}/actions/runs/1002/attempts/1`, {...run, run_attempt: 1});
-  route(`/repos/${repository}/actions/runs/1002/attempts/1/jobs?filter=all&per_page=100&page=1`, {jobs: [{id: 3002, run_id: 1002, run_attempt: 1, head_sha: otherSha, name: "prepublish", status: "completed", conclusion: "success"}]});
-  route("/fixture/receipt/1002", {schemaVersion: 1, repository, tag, version: "0.6.0", tagSha: sha, releaseState: "draft", releaseRunId: "1001", releaseRunAttempt: "1", checkRunId: "501", catalogSha256: "c".repeat(64), archiveSha256: "d".repeat(64), sumsSha256: "e".repeat(64), hostVersion: "18.8.7", smoke: "distribution-smoke", smokePassed: true});
+  route(publisherAttempt, {...run, run_attempt: 1});
+  route(publisherJobs, {jobs: [{...activePrepublish, status: "completed", conclusion: "success"}]});
+  route("/fixture/receipt/1002", publisherReceipt);
   route(`/repos/${repository}/actions/runs/1001/attempts/1`, {id: 1001, run_attempt: 1, path: ".github/workflows/release.yml", event: "push", head_sha: sha, head_branch: tag, status: "completed", conclusion: "success", repository: {full_name: repository}});
   route("/fixture/rerun/1002", {});
   await saveRoutes();
@@ -555,12 +562,105 @@ test("HTTP publisher producer attempt does not reset current attempt-three budge
   expect((await requests()).some(row => row.key === "/fixture/rerun/1002")).toBe(false);
 }, 30000);
 
+for (const conclusion of ["success", "failure"]) test(`HTTP publisher rechecks in-progress prepublish through a listing gap before ${conclusion}`, async () => {
+  const github = await publisherFixture("workflow_run", 1);
+  // No title hint: the observed upload alone must prevent a fallback dispatch after grace.
+  sequence(publisherRuns, [{workflow_runs: []}, {workflow_runs: [activePublisher]}, {workflow_runs: []}, {workflow_runs: [activePublisher]}]);
+  route(publisherAttempt, activePublisher);
+  sequence(publisherJobs, [{jobs: [activePrepublish]}, {jobs: [{...activePrepublish, status: "completed", conclusion}]}]);
+  await saveRoutes();
+  let clock = 0;
+  spyOn(Date, "now").mockImplementation(() => clock);
+  const state = recoveryState();
+  for (clock of [0, 45_000, 60_000]) expect(await workflowRecovery(github, "marketplace-index.yml", tag, sha, state)).toBe(false);
+  expect((await requests()).some(row => row.key.startsWith("/fixture/"))).toBe(false);
+  clock = 75_000;
+  const result = workflowRecovery(github, "marketplace-index.yml", tag, sha, state);
+  if (conclusion === "failure") await expect(result).rejects.toThrow("publisher-prepublish-job-not-successful");
+  else expect(await result).toBe(false);
+  const effects = (await requests()).map(row => row.key).filter(key => key.startsWith("/fixture/") || key.endsWith("/actions/runs/1001/attempts/1"));
+  expect(effects).toEqual(conclusion === "success" ? ["/fixture/receipt/1002", `/repos/${repository}/actions/runs/1001/attempts/1`] : []);
+}, 30000);
+
+test("HTTP publisher holds the active producer across missing listings instead of rerunning an older failure", async () => {
+  const github = await publisherFixture("workflow_run", 1);
+  const older = {...activePublisher, status: "completed", conclusion: "failure"};
+  const newer = {...activePublisher, id: 1003};
+  const failedPromotion = {...newer, status: "completed", conclusion: "failure"};
+  const job = {...activePrepublish, id: 3003, run_id: 1003};
+  const runPath = `/repos/${repository}/actions/runs/1003`;
+  sequence(publisherRuns, [newer, older, newer, older, failedPromotion].map(run => ({workflow_runs: [run]})));
+  route(`${runPath}/artifacts?per_page=100&page=1`, {artifacts: [{id: 2003, name: `prepublish-${tag}-1003-1`, expired: false, size_in_bytes: 1000, workflow_run: {id: 1003, head_sha: otherSha}}]});
+  sequence(`${runPath}/attempts/1`, [newer, newer, failedPromotion]);
+  sequence(`${runPath}/attempts/1/jobs?filter=all&per_page=100&page=1`, [{jobs: [job]}, {jobs: [{...job, status: "completed", conclusion: "success"}]}]);
+  route("/fixture/receipt/1003", publisherReceipt);
+  route("/fixture/rerun/1003", {});
+  await saveRoutes();
+  const state = recoveryState();
+  for (let poll = 0; poll < 4; poll++) expect(await workflowRecovery(github, "marketplace-index.yml", tag, sha, state)).toBe(false);
+  expect((await requests()).some(row => row.key.startsWith("/fixture/rerun/"))).toBe(false);
+  expect(await workflowRecovery(github, "marketplace-index.yml", tag, sha, state)).toBe(false);
+  expect((await requests()).filter(row => row.key.startsWith("/fixture/rerun/")).map(row => row.key)).toEqual(["/fixture/rerun/1003"]);
+}, 30000);
+
+test("HTTP publisher cannot replace the observed pending job with another successful job", async () => {
+  const github = await publisherFixture("workflow_run", 1);
+  route(publisherRuns, {workflow_runs: [activePublisher]});
+  route(publisherAttempt, activePublisher);
+  sequence(publisherJobs, [{jobs: [activePrepublish]}, {jobs: [{...activePrepublish, id: 3003, status: "completed", conclusion: "success"}]}]);
+  await saveRoutes();
+  const state = recoveryState();
+  expect(await workflowRecovery(github, "marketplace-index.yml", tag, sha, state)).toBe(false);
+  await expect(workflowRecovery(github, "marketplace-index.yml", tag, sha, state)).rejects.toThrow("publisher-prepublish-job-not-successful");
+  expect((await requests()).some(row => row.key.startsWith("/fixture/"))).toBe(false);
+}, 30000);
+
+test("HTTP publisher success waits for public proof and forbids rerunning stale failures in either workflow", async () => {
+  const github = await publisherFixture("workflow_run", 1);
+  const success = {...activePublisher, status: "completed", conclusion: "success"};
+  sequence(publisherRuns, [{workflow_runs: [success]}, {workflow_runs: [{...success, conclusion: "failure"}]}]);
+  route(publisherAttempt, success);
+  route(releaseRuns, {workflow_runs: [{...releaseRun, conclusion: "failure"}]});
+  route("/fixture/rerun/1001", {});
+  await saveRoutes();
+  const state = recoveryState();
+  for (const path of ["marketplace-index.yml", "release.yml", "marketplace-index.yml"] as const) {
+    expect(await workflowRecovery(github, path, tag, sha, state)).toBe(false);
+  }
+  expect((await requests()).filter(row => row.key.startsWith("/fixture/")).map(row => row.key)).toEqual(["/fixture/receipt/1002"]);
+}, 30000);
+
+for (const [problem, rows] of [
+  ["wrong attempt", [{...activePrepublish, run_attempt: 2}]],
+  ["invalid id", [{...activePrepublish, id: 0}]],
+  ["ambiguous identity", [activePrepublish, {...activePrepublish, id: 3003}]],
+  ["terminal conclusion", [{...activePrepublish, conclusion: "cancelled"}]],
+  ["unknown status", [{...activePrepublish, status: "unknown"}]],
+] as const) test(`HTTP publisher refuses pending prepublish with ${problem}`, async () => {
+  const github = await publisherFixture("workflow_run", 1);
+  route(publisherRuns, {workflow_runs: [activePublisher]});
+  route(publisherAttempt, activePublisher);
+  route(publisherJobs, {jobs: rows});
+  await saveRoutes();
+  await expect(workflowRecovery(github, "marketplace-index.yml", tag, sha, recoveryState())).rejects.toThrow("publisher-prepublish-job-not-successful");
+  expect((await requests()).some(row => row.key.startsWith("/fixture/"))).toBe(false);
+}, 30000);
+
+test("HTTP pending prepublish cannot hide a failed producer attempt", async () => {
+  const github = await publisherFixture("workflow_run", 1);
+  route(publisherRuns, {workflow_runs: [activePublisher]});
+  route(publisherJobs, {jobs: [activePrepublish]});
+  await saveRoutes();
+  await expect(workflowRecovery(github, "marketplace-index.yml", tag, sha, recoveryState())).rejects.toThrow("publisher-prepublish-job-not-successful");
+  expect((await requests()).some(row => row.key.startsWith("/fixture/"))).toBe(false);
+}, 30000);
+
 for (const status of ["pending", "requested", "completed"]) test(`HTTP unbound ${status} publisher waits without guessing a new dispatch`, async () => {
   await publisherFixture("workflow_run", 1);
   route(`/repos/${repository}/actions/runs/1002/artifacts?per_page=100&page=1`, {artifacts: []});
-  sequence(`/repos/${repository}/actions/workflows/marketplace-index.yml/runs?per_page=100&page=1`, [
+  sequence(publisherRuns, [
     {workflow_runs: []},
-    {workflow_runs: [{id: 1002, run_attempt: 1, path: ".github/workflows/marketplace-index.yml", event: "workflow_run", head_sha: otherSha, head_branch: "main", display_title: `marketplace-index ${tag}`, status, conclusion: null, repository: {full_name: repository}}]},
+    {workflow_runs: [{...activePublisher, display_title: `marketplace-index ${tag}`, status}]},
     {workflow_runs: []},
     {workflow_runs: []},
   ]);
@@ -591,7 +691,7 @@ for (const corruption of ["job-run", "job-attempt", "job-sha", "job-failure", "r
   } else {
     const job = {id: 3002, run_id: corruption === "job-run" ? 999 : 1002, run_attempt: corruption === "job-attempt" ? 2 : 1,
       head_sha: corruption === "job-sha" ? sha : otherSha, name: "prepublish", status: "completed", conclusion: corruption === "job-failure" ? "failure" : "success"};
-    route(`/repos/${repository}/actions/runs/1002/attempts/1/jobs?filter=all&per_page=100&page=1`, {jobs: [job]});
+    route(publisherJobs, {jobs: [job]});
   }
   await saveRoutes();
   await expect(workflowRecovery(github, "marketplace-index.yml", tag, sha, recoveryState())).rejects.toThrow(corruption === "receipt-sha" ? "publisher-receipt-binding-invalid" : "publisher-prepublish-job-not-successful");

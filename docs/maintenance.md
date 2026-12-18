@@ -98,7 +98,7 @@ Recovery publisher-run принимает `workflow_run` и manual dispatch на
 
 Ошибки translate сохраняют только фиксированный allowlist-код собственного валидатора (`translation-response-fields`, `translation-marker-mismatch`, `translation-technical-literal-mismatch` и другие), без пути настройки, option keys и текста ответа. Остальные `Error` остаются обезличенными; это диагностическая различимость, не ослабление валидации и не разрешение повторять заблокированный перевод. При failed translate `requests.json` остаётся только на runner и не загружается: публичные prepared/outcome artifacts не содержат отвергнутого ответа.
 
-Для новой строки модель получает список обязательных технических литералов по полям. Если первый ответ не сохранил литералы, pipeline один раз запрашивает исправленный перевод этой строки и снова проверяет его по тем же правилам. Повторный отказ блокирует кандидата; ошибки формы ответа и HTTP не запускают этот шаг исправления. В `requests.json` попадают только принятые ответы.
+Для новой строки модель получает список обязательных технических литералов по полям. При ошибке проверки перевода, включая форму ответа, допускаются ещё два запроса исправления той же строки (всего три попытки). Каждый ответ проходит одну и ту же проверку. Третий отказ блокирует кандидата. Ошибки HTTP не запускают этот цикл. В `requests.json` попадают только принятые ответы.
 
 Slash-пары обычных слов допускают перевод и в lowercase, и в Titlecase; ALLCAPS-сокращения, пути с `/`, `./`, `../`, расширением файла и backtick-литералы по-прежнему требуют точного сохранения.
 
@@ -130,7 +130,9 @@ bun scripts/maintenance.ts --pin <release-pin.json> --package <archive.tgz> --st
 
 Fine-grained PAT принадлежит закреплённому `controllerLogin` типа User и ограничен этим репозиторием: Contents RW, Pull requests RW, Actions RW, Checks Read. Он доступен только publish/finalize; git использует временный askpass вне checkout, gh получает token только в собственном env. Checkout всегда `persist-credentials: false`.
 
-Cron `17 6 * * *` и manual dispatch без `version` запускают read-only `discover`, который выбирает очередного отсутствующего участника целевого окна. Явный `version` разрешён только если он равен следующему кандидату; иначе возвращается `requested-version-not-next`. Manual ref не main не допускается к secret jobs. `discover` сначала ищет незавершённый собственный выпуск, затем registry window и возвращает `no-work|prepare|resume|blocked`. `no-work` не вызывает модель и не мутирует GitHub. Артефакт `maintenance-<hostVersion>-<runId>-<runAttempt>` проверяется по originating workflow/run/attempt; собственные hashes не являются аутентификацией.
+`upstream-tick.yml` каждые 10 минут сверяет npm `latest` с закреплённой версией OMP в `main`. Почасовой резерв `17 * * * *` и ручной тик сначала проверяют тег релиза независимо от npm, затем сверяют три последние стабильные версии с поддерживаемыми. Оба расписания зависят от GitHub Actions и могут задерживаться. При расхождении и отсутствии активного выпуска таймер запрашивает обычный запуск без сброса блокировок. Повтор после ошибки на том же коммите — не раньше чем через час, после трёх сбоев — через сутки. После `released` контроллер сразу запрашивает проверку следующей версии на новом `main`. При отсутствии работы, блокировке или ошибке цепочка прекращается.
+
+Запуск без `version` выбирает очередного отсутствующего участника целевого окна. Явный `version` разрешён только если он равен следующему кандидату; иначе возвращается `requested-version-not-next`. Manual ref не main не допускается к secret jobs. `discover` сначала ищет незавершённый собственный выпуск, затем registry window и возвращает `no-work|prepare|resume|blocked`. `no-work` не вызывает модель и не мутирует GitHub. Артефакт `maintenance-<hostVersion>-<runId>-<runAttempt>` проверяется по originating workflow/run/attempt; собственные hashes не являются аутентификацией.
 
 Production dispatch требует отдельного разрешения. Локальные тесты не подтверждают настройку secrets или публичный выпуск. Внешний Orca в `smoke-installed-host.ts` — отдельный ручной PTY smoke, не orchestration path.
 
@@ -156,7 +158,7 @@ Runtime-копия, `config.json`, `state.json` и JSONL-журнал живут
 
 `scripts/install-maintenance-watch.ps1` регистрирует задачу `omp-settings-ru-upstream-watch` только если принятый `main` содержит те же байты watcher: absolute пути `gh`/`powershell` разрешаются при установке, runtime-копия обновляется только установщиком. Задача работает от текущего пользователя (Interactive/Limited, без пароля и SYSTEM), hourly repetition 1h, `StartWhenAvailable`, `MultipleInstances=IgnoreNew`, лимит 10 минут, без пробуждения ПК и без изменения ExecutionPolicy. Задача с тем же именем, но другим action/account/run level — `scheduled-task-ownership-conflict`, а не перезапись. `-Uninstall` удаляет только задачу и сохраняет state/журнал; `-WhatIf` печатает план и ничего не меняет.
 
-Один локальный тик и ежедневный GitHub schedule не заменяют друг друга: при выключенном компьютере работает cron `17 6 * * *`, а общий выключатель обоих инициаторов — `MAINTENANCE_PAUSED`, не локальный файл. Параллельные тики одного runtime-корня ограничены его mutex-ом, гонка с hosted concurrency разрешается hosted `discover` (no-work/resume), поэтому дублирующий dispatch безопасен, но не создаёт второго кандидата.
+Локальный тик дополняет расписания GitHub и не нужен для их работы. Общий выключатель — `MAINTENANCE_PAUSED`, не локальный файл. Параллельные тики одного runtime-корня ограничены его mutex-ом, гонка с hosted concurrency разрешается hosted `discover` (no-work/resume), поэтому дублирующий dispatch не создаёт второго кандидата.
 
 
 ### смысловое ревью отключено
