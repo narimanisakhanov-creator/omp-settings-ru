@@ -1,35 +1,37 @@
-# OMP 19.8.1 → 19.8.2
+# OMP 19.8.2 → 19.8.3
 
-Релиз 0.63.0. Сводка основана на каталогах базы и кандидата и снимках трёх платформ новой версии. Исторические переводы сохранены, но не перечислены.
+Релиз 0.64.0. Сводка основана на каталогах базы и кандидата и снимках трёх платформ новой версии. Исторические переводы сохранены, но не перечислены.
 
-## Новые настройки на русском (4)
+## Новые настройки на русском (1)
 
 | настройка | путь | sourceHash | платформы |
 | --- | --- | --- | --- |
-| Провайдер голосовых звонков | `live.provider` | `cefc5d4bba47b81f7342eb6fbb3b08d002b4398d34b3a908d13ddfa1f7221d5a` | win32, linux, darwin |
-| Порог объединения инструментов MCP в пространство имён | `mcp.namespaceThreshold` | `8c9e7dc0e44ab9f0b3570530b7dad771f13d4c68e2b2449cba1ac9375a471029` | win32, linux, darwin |
-| Цель управления | `steeringTarget` | `d2949bae55d713e9c9c61104d10c60b47295b91322c8695dcb33b00879e9ce32` | win32, linux, darwin |
-| Выполнять вызовы инструментов, записанные в виде текста | `tools.textToolCalls` | `fd35d6219bfae2ba500ad52dc8d0525b4300a4a897580a772829da9c5106027e` | win32, linux, darwin |
+| Дельта-туннель | `providers.deltaTunnel` | `7129ba0a9e42b83b8134d42c869bf84487b3f3880e4c0552e58dcd326b3cb57e` | win32, linux, darwin |
 
-## Обновлены переводы изменившихся настроек (4)
+## Обновлены переводы изменившихся настроек (3)
 
 | настройка | путь | новый sourceHash | платформы |
 | --- | --- | --- | --- |
-| Восстановление данных встроенных правок | `edit.recoverInlineEdits` | `9524936e9f1191ab7b8e896c74da4f9305bc7d2758f1703ac9cda2435b77127a` | win32, linux, darwin |
-| Конечная точка для голосового общения в реальном времени | `live.endpoint` | `1390ec310386f7b155c1e3aef54499fb260a2fbacba5aac7bf49e99b4b8a9509` | win32, linux, darwin |
-| Голос Live | `live.voice` | `32930cd14815c008d02737d816502a3fa0ad065d09ce12411fdccad006b76eb2` | win32, linux, darwin |
-| Пространства имён MCP в eval | `mcp.evalNamespaces` | `44b6b64dd185c2b49b117ef5a42cfd4f230855ac75330347141d2daafd1beff8` | win32, linux, darwin |
+| Порядок методов компактизации в простое | `compaction.idleMethodOrder` | `7d7841cfc21bc011bd25f1272e1a36f81bc22f56c67b8167cf5c489b043b3ba2` | win32, linux, darwin |
+| Прогрев кэша | `providers.cacheWarming` | `15aa32bb9953f55b67655fcc6e1898965da97ffa8f367eb121fc3ff6a419f0af` | win32, linux, darwin |
+| Эксперимент Spotlight | `spotlight.experiment.enabled` | `890f0f58fed3e5c3e5e99aa31b785b6b35aaea078c4aaa4c29d37604e93ef0fd` | win32, linux, darwin |
+
+## Больше не доступны в OMP 19.8.3 (1)
+
+| настройка в OMP | путь | платформы старого хоста |
+| --- | --- | --- |
+| Stencil Delta Tunnel | `providers.stencilDeltaTunnel` | win32, linux, darwin |
 
 ## Покрытие каталога
 
 | OMP | платформа | настройки |
 | --- | --- | --- |
-| 19.8.0 | win32 | 536/536 |
-| 19.8.0 | linux | 536/536 |
-| 19.8.0 | darwin | 536/536 |
 | 19.8.1 | win32 | 536/536 |
 | 19.8.1 | linux | 536/536 |
 | 19.8.1 | darwin | 536/536 |
 | 19.8.2 | win32 | 540/540 |
 | 19.8.2 | linux | 540/540 |
 | 19.8.2 | darwin | 540/540 |
+| 19.8.3 | win32 | 540/540 |
+| 19.8.3 | linux | 540/540 |
+| 19.8.3 | darwin | 540/540 |
