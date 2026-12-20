@@ -31,6 +31,7 @@ export function isTranslationAccessDenial(reason: string, stage: OutcomeStage): 
   return stage === "translate" && (reason === "model-http-402" || reason === "model-http-403");
 }
 export function classifyOutcomeReason(reason: string, stage: OutcomeStage): boolean {
+  if (stage === "translate" && reason === "translate-failed:translate:translation-technical-literal-mismatch") return true;
   return isTranslationAccessDenial(reason, stage) || TRANSPORT.test(reason) || (stage === "discover" && ["companion-package-unavailable", "native-asset-unavailable"].includes(reason));
 }
 export function outcomeArtifactName(runId: string, attempt: string): string {

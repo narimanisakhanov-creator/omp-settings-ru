@@ -18,6 +18,22 @@ test("classifies only typed retry reasons at the permitted stages", () => {
   }
 });
 
+test("only exact translate literal mismatches can spend the ordinary retry budget", () => {
+  const reason = "translate-failed:translate:translation-technical-literal-mismatch";
+  const failure = parseOutcome({ ...blocked(), stage: "translate", reason });
+  const version = failure.candidateVersion;
+  expect(canStartPreparation([failure], baseSha, version, false)).toBe(true);
+  expect(canStartPreparation([failure, failure], baseSha, version, false)).toBe(false);
+  expect(canStartPreparation([blocked(), failure], baseSha, version, false)).toBe(false);
+  expect(canStartPreparation([parseOutcome({ ...failure, retryable: false })], baseSha, version, false)).toBe(false);
+  for (const stage of ["discover", "prepare", "verify", "publish"] as const) {
+    expect(() => parseOutcome({ ...failure, stage })).toThrow("maintenance-outcome-invalid");
+  }
+  for (const other of [`${reason}:detail`, "translate-failed:input:translation-technical-literal-mismatch", "translate-failed:translate:translation-marker-mismatch"]) {
+    expect(classifyOutcomeReason(other, "translate")).toBe(false);
+  }
+});
+
 test("bounds artifacts and refuses unconfirmed retryability", () => {
   expect(outcomeArtifactName("123", "2")).toBe("maintenance-outcome-123-2");
   expect(() => outcomeArtifactName("run-1", "0")).toThrow();
