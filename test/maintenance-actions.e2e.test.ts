@@ -630,9 +630,11 @@ test("translation CLI repairs literal drift within three attempts without publis
     repeated = true; requests.length = 0;
     await writeFile(join(bundle, "data/src/translations/ru-catalog.json"), original);
     await writeFile(join(bundle, "input.json"), JSON.stringify({ snapshots })); await writeBundleManifest(bundle, manifest(base));
-    const failed = Bun.spawn([process.execPath, cli, "translate", "--bundle", bundle], { cwd: root, env: environment, stdout: "pipe", stderr: "pipe" });
+    const output = join(root, "translate-output");
+    const failed = Bun.spawn([process.execPath, cli, "translate", "--bundle", bundle], { cwd: root, env: { ...environment, GITHUB_OUTPUT: output }, stdout: "pipe", stderr: "pipe" });
     expect(await new Response(failed.stderr).text()).toBe("translate-failed:translate:translation-technical-literal-mismatch\n");
     expect(await failed.exited).not.toBe(0); expect(requests).toHaveLength(3);
+    expect(await Bun.file(output).text()).toBe("reason=translate-failed:translate:translation-technical-literal-mismatch\nretryable=true\n");
     expect(await Bun.file(join(bundle, "data/src/translations/ru-catalog.json")).text()).toBe(original);
   } finally { server.stop(true); }
 }, 30000);
