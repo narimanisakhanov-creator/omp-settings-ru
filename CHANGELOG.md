@@ -1,3 +1,34 @@
+## 0.66.0
+
+OMP 19.8.4 → 19.8.6.
+
+### RU · Поиск настроек на русском
+
+Для пользователей Oh My Pi 19.8.6. Проверено по каталогу для Windows, Linux и macOS:
+
+- Новые настройки на русском: 3 — Задержка отображения статуса запроса (`display.requestStatusDelaySeconds`), Завершение звонка при бездействии (`live.idleStopMinutes`), Общий начальный блок кэша промптов для субагентов (`task.promptCacheFanout`).
+- Покрытие: 19.8.3 540/540, 19.8.4 541/541, 19.8.6 544/544. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.66.0/upgrade-report.md).
+
+**Установить из Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Обновить вместо установки:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+В новой сессии открой `/settings`: названия и описания настроек будут на русском. Вкладки и группы останутся на английском.
+
+### EN · Search settings in Russian
+
+For Oh My Pi 19.8.6 users. New settings translated: 3.
+
+Checked against the Windows, Linux and macOS catalogs. Coverage: 19.8.3 540/540, 19.8.4 541/541, 19.8.6 544/544. [Full report](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.66.0/upgrade-report.md).
+
+**Install from Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Update instead of reinstalling:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+Open `/settings` in a new session: setting names and descriptions appear in Russian. Tabs and groups stay in English.
+
+**Файлы / Files:** `marketplace.json`, `omp-settings-ru-0.66.0.tgz`, `SHA256SUMS`.
+
 ## 0.65.0
 
 OMP 19.8.3 → 19.8.4.
