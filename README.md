@@ -7,10 +7,10 @@
 <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest"><img src="https://img.shields.io/github/v/release/narimanisakhanov-creator/omp-settings-ru?label=release&color=bd3a80" alt="Release"></a>
 <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml"><img src="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml/badge.svg?branch=main" alt="CI"></a>
 <!-- omp-badges:start -->
-<img src="https://img.shields.io/badge/OMP-19.8.3--19.8.6-8a2be2" alt="OMP 19.8.3, 19.8.4, 19.8.6">
+<img src="https://img.shields.io/badge/OMP-19.8.4--19.8.7-8a2be2" alt="OMP 19.8.4, 19.8.6, 19.8.7">
 <!-- omp-badges:end -->
 <!-- omp-coverage:start -->
-<img src="https://img.shields.io/badge/перевод-544%2F544_(100%25)-brightgreen" alt="Покрытие каталога 544/544">
+<img src="https://img.shields.io/badge/перевод-546%2F546_(100%25)-brightgreen" alt="Покрытие каталога 546/546">
 <!-- omp-coverage:end -->
 </p>
 <p align="center"><a href="#установка"><b>Установить</b></a> · <a href="https://narimanisakhanov-creator.github.io/omp-settings-ru/#demo">Сравнить переводы</a> · <a href="#поддерживаемые-версии-omp">Версии</a> · <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/docs/faq.md">FAQ</a> · <a href="README.en.md">English</a></p>
@@ -67,9 +67,9 @@ omp plugin install omp-settings-ru@omp-settings-ru
 
 | OMP | Windows | Linux | macOS |
 | --- | ---: | ---: | ---: |
-| 19.8.3 | 540/540 | 540/540 | 540/540 |
 | 19.8.4 | 541/541 | 541/541 | 541/541 |
 | 19.8.6 | 544/544 | 544/544 | 544/544 |
+| 19.8.7 | 546/546 | 546/546 | 546/546 |
 
 Для установленной версии сверяйтесь с [выпуском](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest). Вне таблицы полное покрытие не гарантируется.
 [Манифест](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/test/fixtures/host-snapshots/supported-hosts.json) · [Проверки CI](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/.github/workflows/check.yml) · [Как проверяется панель](CONTRIBUTING.md#матрица-и-peer-диапазон)
