@@ -1,3 +1,35 @@
+## 0.67.0
+
+OMP 19.8.6 → 19.8.7.
+
+### RU · Поиск настроек на русском
+
+Для пользователей Oh My Pi 19.8.7. Проверено по каталогу для Windows, Linux и macOS:
+
+- Новые настройки на русском: 2 — Ограничивать усилия субагентов уровнем родительской сессии (`task.capEffortAtParent`), Стиль курсора агента (`tools.agentCursorStyle`).
+- Обновлены переводы изменившихся настроек: 1 — Хранение настроек ролей моделей (`modelRoleStorage`).
+- Покрытие: 19.8.4 541/541, 19.8.6 544/544, 19.8.7 546/546. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.67.0/upgrade-report.md).
+
+**Установить из Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Обновить вместо установки:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+В новой сессии открой `/settings`: названия и описания настроек будут на русском. Вкладки и группы останутся на английском.
+
+### EN · Search settings in Russian
+
+For Oh My Pi 19.8.7 users. New settings translated: 2. Translations updated: 1.
+
+Checked against the Windows, Linux and macOS catalogs. Coverage: 19.8.4 541/541, 19.8.6 544/544, 19.8.7 546/546. [Full report](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.67.0/upgrade-report.md).
+
+**Install from Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Update instead of reinstalling:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+Open `/settings` in a new session: setting names and descriptions appear in Russian. Tabs and groups stay in English.
+
+**Файлы / Files:** `marketplace.json`, `omp-settings-ru-0.67.0.tgz`, `SHA256SUMS`.
+
 ## 0.66.0
 
 OMP 19.8.4 → 19.8.6.
