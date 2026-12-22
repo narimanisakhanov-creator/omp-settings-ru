@@ -1,3 +1,35 @@
+## 0.69.0
+
+OMP 19.8.8 → 19.8.9.
+
+### RU · Поиск настроек на русском
+
+Для пользователей Oh My Pi 19.8.9. Проверено по каталогу для Windows, Linux и macOS:
+
+- Новые настройки на русском: 2 — Голосовая модель (`live.model`), Заголовки вместо сводок рассуждений (`thinkingTitles`).
+- Обновлены переводы изменившихся настроек: 2 — Шаг удаления изображений и аудио (`images.evictionStep`), Голос Live (`live.voice`).
+- Покрытие: 19.8.7 546/546, 19.8.8 546/546, 19.8.9 548/548. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.69.0/upgrade-report.md).
+
+**Установить из Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Обновить вместо установки:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+В новой сессии открой `/settings`: названия и описания настроек будут на русском. Вкладки и группы останутся на английском.
+
+### EN · Search settings in Russian
+
+For Oh My Pi 19.8.9 users. New settings translated: 2. Translations updated: 2.
+
+Checked against the Windows, Linux and macOS catalogs. Coverage: 19.8.7 546/546, 19.8.8 546/546, 19.8.9 548/548. [Full report](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.69.0/upgrade-report.md).
+
+**Install from Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Update instead of reinstalling:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+Open `/settings` in a new session: setting names and descriptions appear in Russian. Tabs and groups stay in English.
+
+**Файлы / Files:** `marketplace.json`, `omp-settings-ru-0.69.0.tgz`, `SHA256SUMS`.
+
 ## 0.68.0
 
 OMP 19.8.7 → 19.8.8.
