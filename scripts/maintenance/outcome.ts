@@ -21,6 +21,7 @@ const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const STAGES = ["discover", "prepare", "translate", "verify", "publish"] as const;
 const RESULTS = ["no-work", "deferred", "released", "retired", "blocked"] as const;
 export const TRANSLATION_COOLDOWN = "translation-access-cooldown";
+export const MACOS_CAPACITY_COOLDOWN = "macos-capacity-cooldown";
 const STALE_ADMISSION = "fresh-discovery-required";
 const TRANSPORT = /^(?:(?:registry|github|model)-http-(?:429|5\d\d)|registry-timeout|model-timeout)$/;
 
@@ -42,7 +43,12 @@ export function parseOutcome(value: unknown): MaintenanceOutcome {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("maintenance-outcome-invalid");
   const raw = value as Record<string, unknown>;
   if (Object.keys(raw).some(key => !["schemaVersion", "baseSha", "candidateVersion", "stage", "outcome", "reason", "retryable", "retryBlocked", "ordinaryFailures"].includes(key)) || raw.schemaVersion !== 1 || typeof raw.baseSha !== "string" || !SHA.test(raw.baseSha) || typeof raw.candidateVersion !== "string" || !VERSION.test(raw.candidateVersion) || !STAGES.includes(raw.stage as OutcomeStage) || !RESULTS.includes(raw.outcome as OutcomeResult) || typeof raw.reason !== "string" || sanitizeOutcomeReason(raw.reason) !== raw.reason || typeof raw.retryable !== "boolean" || (raw.retryBlocked !== undefined && raw.retryBlocked !== true) || (raw.retryable && (raw.outcome !== "blocked" || !classifyOutcomeReason(raw.reason, raw.stage as OutcomeStage)))) throw new Error("maintenance-outcome-invalid");
-  if (raw.outcome === "deferred" && (raw.stage !== "discover" || ![TRANSLATION_COOLDOWN, STALE_ADMISSION].includes(raw.reason) || raw.retryBlocked)) throw new Error("maintenance-outcome-invalid");
+  if (raw.outcome === "deferred") {
+    const allowed = raw.reason === MACOS_CAPACITY_COOLDOWN
+      ? raw.stage === "discover" || raw.stage === "publish"
+      : raw.stage === "discover" && [TRANSLATION_COOLDOWN, STALE_ADMISSION].includes(raw.reason);
+    if (!allowed || raw.retryBlocked) throw new Error("maintenance-outcome-invalid");
+  }
   if (raw.ordinaryFailures !== undefined && ((raw.ordinaryFailures !== 0 && raw.ordinaryFailures !== 1) || raw.retryable !== true || !isTranslationAccessDenial(raw.reason, raw.stage as OutcomeStage) || (raw.retryBlocked && raw.ordinaryFailures !== 0))) throw new Error("maintenance-outcome-invalid");
   return raw as unknown as MaintenanceOutcome;
 }
@@ -81,6 +87,14 @@ export function outcomeFromJobs(input: OutcomeJobs): MaintenanceOutcome | null {
       const reason = sanitizeOutcomeReason(job.reason ?? `${stage}-${job.result || "unavailable"}`);
       return finish(stage, "blocked", reason, job.retryable === "true" && classifyOutcomeReason(reason, stage));
     }
+  }
+  // Waiting for a runner neither spends nor resets the preparation budget.
+  const waitingAtDiscovery = input.mode === "deferred" && input.discover.result === "success" && input.discover.reason === MACOS_CAPACITY_COOLDOWN;
+  const waitingAtPublish = (input.mode === "prepare" || input.mode === "resume") && input.publish?.result === "success"
+    && input.publish.outcome === "deferred" && input.publish.reason === MACOS_CAPACITY_COOLDOWN;
+  if (waitingAtDiscovery || waitingAtPublish) {
+    return parseOutcome({ schemaVersion: 1, baseSha: input.baseSha, candidateVersion: input.candidateVersion,
+      stage: waitingAtDiscovery ? "discover" : "publish", outcome: "deferred", reason: MACOS_CAPACITY_COOLDOWN, retryable: false });
   }
   if (input.mode === "blocked") return finish("discover", "blocked", input.discover.reason ?? "discovery-blocked");
   if (input.mode === "no-work") return finish("discover", "no-work", "no-work");

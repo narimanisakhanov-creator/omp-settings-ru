@@ -1,6 +1,7 @@
 import type { ControllerPolicy } from "./contracts";
 import type { HostedGitHub } from "./actions-github";
 import { asRecord, readNumber, readString } from "./json";
+import { MACOS_CAPACITY_COOLDOWN } from "./outcome";
 
 /**
  * Восстановление обязательного прогона `check.yml` на точном коммите.
@@ -8,17 +9,21 @@ import { asRecord, readNumber, readString } from "./json";
  * Контракт: доказательством служит **завершённый успешный** прогон `push`-события на этом SHA и полный набор
  * обязательных job-ов последней попытки. Всё остальное — либо ожидание, либо отказ.
  *
- * Повтор разрешён только как повтор **неизменных байтов**: `rerun --failed` того же прогона, не более трёх
- * попыток (`run_attempt < 3`). Это не утверждение, что причина сбоя инфраструктурная, и не повод править
- * тесты или принимать старый успешный attempt вместо нового неуспешного. Исчерпанный бюджет — durable отказ:
- * счётчик живёт в `run_attempt` GitHub, поэтому рестарт процесса его не обнуляет.
+ * Повтор разрешён только как `rerun --failed` того же прогона. Бюджет восстанавливается по истории попыток
+ * GitHub. Только доказанная нехватка macOS-раннеров не расходует обычную попытку; у неё отдельный предел.
  *
  * Отказы, которые нельзя обойти: `action_required`, отсутствующий workflow, neutral/skipped обязательный job,
  * чужой репозиторий/SHA/ветка. Они блокируют кандидата до вмешательства человека.
  */
 
-/** Потолок повторов одного прогона: attempt 1 — исходный, 2 и 3 — допустимые повторы. */
+/** Исходная попытка и два повтора для обычных ошибок. */
 export const MAX_RUN_ATTEMPTS = 3;
+const MAX_CAPACITY_RERUNS = 6;
+const CAPACITY_COOLDOWN_MS = 60 * 60_000;
+
+export class MacosCapacityCooldown extends Error {
+  constructor() { super(MACOS_CAPACITY_COOLDOWN); }
+}
 
 /** Повторный POST не отправляется, пока не истёк этот срок наблюдения за новым attempt. */
 const RERUN_OBSERVATION_MS = 60_000;
@@ -57,6 +62,81 @@ function boundRuns(
     });
   }
   return runs.sort((left, right) => right.id - left.id);
+}
+
+/** Неполная выдача не доказывает отсутствие других ошибок. Успешные jobs могут быть переиспользованы. */
+async function capacityCancellation(github: HostedGitHub, run: BoundRun, attempt: number): Promise<number | undefined> {
+  const root = `repos/${github.policy.repository}`;
+  const path = `${root}/actions/runs/${run.id}/attempts/${attempt}/jobs?filter=all`;
+  const seen = new Set<number>();
+  let total: number | undefined;
+  let latest: number | undefined;
+  for (let page = 1; page <= 100; page++) {
+    const response = asRecord(await github.api(`${path}&per_page=100&page=${page}`).catch(() => undefined));
+    const jobs = response?.jobs;
+    total ??= readNumber(response, "total_count");
+    if (!total || !Number.isSafeInteger(total) || response?.total_count !== total || !Array.isArray(jobs)
+      || jobs.length !== Math.min(100, total - seen.size)) return undefined;
+    for (const raw of jobs) {
+      const job = asRecord(raw);
+      const id = readNumber(job, "id");
+      const origin = readNumber(job, "run_attempt");
+      if (!job || !id || !Number.isSafeInteger(id) || id < 1 || seen.has(id) || job.run_id !== run.id
+        || job.head_sha !== run.headSha || job.status !== "completed" || !origin || !Number.isSafeInteger(origin)
+        || origin < 1 || origin > attempt) return undefined;
+      seen.add(id);
+      if (job.conclusion === "success") continue;
+      if (origin !== attempt || job.conclusion !== "cancelled" || job.runner_id !== 0 || job.runner_name !== ""
+        || !Array.isArray(job.steps) || job.steps.length !== 0 || !Array.isArray(job.labels) || job.labels.length !== 1
+        || job.labels[0] !== "macos-15" || !/^check \(macos-15, \d+\.\d+\.\d+\)$/.test(readString(job, "name") ?? "")) return undefined;
+      const time = readString(job, "completed_at") ?? "";
+      const completed = Date.parse(time);
+      if (!Number.isFinite(completed)) return undefined;
+      const iso = new Date(completed).toISOString();
+      if (time !== iso && time !== iso.replace(".000Z", "Z")) return undefined;
+      const annotations = await github.list(`${root}/check-runs/${id}/annotations`).catch(() => undefined);
+      if (!annotations) return undefined;
+      let acquisitionFailure = false;
+      let capacityNotice = false;
+      for (const note of annotations) {
+        if (note.annotation_level === "failure") {
+          if (note.path !== ".github" || note.message !== "The job was not acquired by Runner of type hosted even after multiple attempts") return undefined;
+          acquisitionFailure = true;
+        } else if (note.path === ".github" && note.annotation_level === "notice"
+          && note.message === "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.") capacityNotice = true;
+      }
+      if (!acquisitionFailure || !capacityNotice) return undefined;
+      if (latest === undefined || completed > latest) latest = completed;
+    }
+    if (seen.size === total) break;
+  }
+  if (latest === undefined || seen.size !== total) return undefined;
+  // Даже при отмене всех macOS jobs сам workflow мог завершиться по таймауту.
+  const workflow = attempt === run.attempt ? run
+    : await readRun(github, run.id, attempt, run.headSha, run.headBranch).catch(() => undefined);
+  if (workflow?.status !== "completed" || (workflow.conclusion !== "failure" && workflow.conclusion !== "cancelled")) return undefined;
+  return latest;
+}
+
+export async function checkRetryDecision(github: HostedGitHub, run: BoundRun): Promise<"retry" | "deferred" | "exhausted"> {
+  if (run.attempt >= MAX_RUN_ATTEMPTS + MAX_CAPACITY_RERUNS) return "exhausted";
+  let ordinary = 0;
+  let capacity = 0;
+  let lastCancellation: number | undefined;
+  for (let attempt = run.attempt; attempt > 0; attempt--) {
+    const completed = attempt === run.attempt && run.conclusion === "timed_out"
+      ? undefined : await capacityCancellation(github, run, attempt);
+    if (completed === undefined) {
+      if (++ordinary >= MAX_RUN_ATTEMPTS) return "exhausted";
+    } else {
+      if (++capacity > MAX_CAPACITY_RERUNS) return "exhausted";
+      if (attempt === run.attempt) lastCancellation = completed;
+    }
+    // Не читаем более старые попытки, если они уже не могут исчерпать ни один бюджет.
+    const remaining = attempt - 1;
+    if (ordinary + remaining < MAX_RUN_ATTEMPTS && capacity + remaining <= MAX_CAPACITY_RERUNS) break;
+  }
+  return lastCancellation !== undefined && Date.now() < lastCancellation + CAPACITY_COOLDOWN_MS ? "deferred" : "retry";
 }
 
 /** Значение для сводки: только печатаемые символы, ограниченная длина, без управляющих последовательностей. */
@@ -159,7 +239,9 @@ export async function ensureCheckRun(
       // action_required, startup_failure, stale, neutral: разрешений и состояния workflow недостаточно.
       throw new Error(`check-run-blocked:${run.conclusion}:${run.id}`);
     }
-    if (run.attempt >= MAX_RUN_ATTEMPTS) throw new Error(`candidate-checks-retries-exhausted:${run.id}`);
+    const decision = await checkRetryDecision(github, run);
+    if (decision === "deferred") throw new MacosCapacityCooldown();
+    if (decision === "exhausted") throw new Error(`candidate-checks-retries-exhausted:${run.id}`);
     const summary = await failedJobSummary(github, run);
     await writeSummary(["## Failed required checks", "", ...summary]);
     try {

@@ -82,6 +82,23 @@ test("deferral is neither a failure nor a release and cannot conceal a failed di
   expect(() => parseOutcome({ ...deferred, retryAfter: 1 })).toThrow("maintenance-outcome-invalid");
 });
 
+test("macOS capacity waits survive collection without spending or resetting preparation attempts", () => {
+  const reason = "macos-capacity-cooldown";
+  const common = { baseSha, candidateVersion: "18.13.4", retryBlocked: true, discover: { result: "success" } };
+  const publish = { result: "success", outcome: "deferred", reason };
+  for (const mode of ["deferred", "prepare", "resume"]) {
+    const input = mode === "deferred" ? { ...common, mode, discover: { result: "success", reason } } : { ...common, mode, publish };
+    const wait = outcomeFromJobs(input)!;
+    expect(wait).toMatchObject({ stage: mode === "deferred" ? "discover" : "publish", outcome: "deferred", reason, retryable: false });
+    expect(wait.retryBlocked).toBeUndefined();
+    expect(canStartPreparation([blocked(), wait], baseSha, common.candidateVersion, false)).toBe(true);
+    expect(canStartPreparation([blocked(), wait, blocked()], baseSha, common.candidateVersion, false)).toBe(false);
+    expect(() => parseOutcome({ ...wait, stage: "verify" })).toThrow("maintenance-outcome-invalid");
+  }
+  expect(outcomeFromJobs({ ...common, mode: "resume", publish: { ...publish, result: "failure" } })).toMatchObject({ outcome: "blocked" });
+  expect(outcomeFromJobs({ ...common, mode: "resume", publish: { ...publish, reason: "unknown" } })).toMatchObject({ outcome: "blocked" });
+});
+
 test("writer preserves typed failure and release/retirement distinction", () => {
   const common = { baseSha, candidateVersion: "18.13.4", mode: "prepare", discover: { result: "success" }, prepare: { result: "failure", reason: "registry-http-503", retryable: "true" } };
   expect(outcomeFromJobs(common)).toMatchObject({ stage: "prepare", outcome: "blocked", reason: "registry-http-503", retryable: true });
