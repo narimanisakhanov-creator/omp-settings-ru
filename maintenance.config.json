@@ -31,7 +31,7 @@
       "command": 30000,
       "verification": 1800000,
       "release": 5400000,
-      "checks": 2400000
+      "checks": 3600000
     }
   }
 }
