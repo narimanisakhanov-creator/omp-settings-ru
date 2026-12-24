@@ -23,6 +23,7 @@ jobs:
       contents: read
       pull-requests: read
       actions: read
+      checks: read
     outputs:
       mode: ${{ steps.discover.outputs.mode }}
       version: ${{ steps.discover.outputs.version }}

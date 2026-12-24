@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { GitHub } from "../scripts/maintenance/github";
 import type { ControllerPolicy } from "../scripts/maintenance/contracts";
 import { HostedGitHub } from "../scripts/maintenance/actions-github";
-import { ensureCheckRun } from "../scripts/maintenance/check-recovery";
+import { checkRetryDecision, ensureCheckRun, MacosCapacityCooldown } from "../scripts/maintenance/check-recovery";
 import { workflowRecovery } from "../scripts/maintenance/actions-publish";
 
 const repository = "narimanisakhanov-creator/omp-settings-ru";
@@ -426,6 +426,118 @@ for (const rejected of [false, true]) test(`HTTP ${rejected ? "rejected" : "acce
   expect(clock).toBe(60_000);
   expect((await requests()).filter(row => row.key === "/fixture/rerun/501")).toHaveLength(1);
 }, 30000);
+
+const capacityTime = "2026-12-22T21:00:00Z";
+const capacityFailure = {path: ".github", annotation_level: "failure", message: "The job was not acquired by Runner of type hosted even after multiple attempts"};
+const capacityNotice = {path: ".github", annotation_level: "notice", message: "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."};
+function capacityJob(attempt: number) {
+  return {id: 900 + attempt, run_id: 501, run_attempt: attempt, head_sha: sha, status: "completed", conclusion: "cancelled",
+    name: "check (macos-15, 19.8.10)", labels: ["macos-15"], runner_id: 0, runner_name: "", steps: [], completed_at: capacityTime};
+}
+const capacityRoot = `repos/${repository}`;
+const attemptJobs = (attempt: number) => `${capacityRoot}/actions/runs/501/attempts/${attempt}/jobs?filter=all&per_page=100&page=1`;
+const annotations = (id: number) => `${capacityRoot}/check-runs/${id}/annotations?per_page=100&page=1`;
+
+test("HTTP four macOS cancellations defer until one hour after the last job, then issue one failed-only POST", async () => {
+  await fixture();
+  const current = workflow({run_attempt: 4, conclusion: "failure"});
+  const blocked = workflow({run_attempt: 5, conclusion: "action_required"});
+  const path = `/${capacityRoot}/actions/runs?head_sha=${sha}&per_page=100&page=1`;
+  sequence(path, [current, current, blocked].map(run => ({total_count: 1, workflow_runs: [run]})));
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const job = capacityJob(attempt);
+    const rows = [jobs()[0], job];
+    if (attempt === 4) {
+      rows.push({...job, id: 905, name: "check (macos-15, 19.8.9)", completed_at: "2026-12-22T21:01:00Z"});
+      route(`/${annotations(905)}`, [capacityFailure, capacityNotice]);
+    }
+    if (attempt < 4) route(`/${capacityRoot}/actions/runs/501/attempts/${attempt}`, {...current, run_attempt: attempt});
+    route(`/${attemptJobs(attempt)}`, {total_count: rows.length, jobs: rows});
+    route(`/${annotations(job.id)}`, [capacityNotice, capacityFailure]);
+  }
+  route(`/${capacityRoot}/actions/runs/501/attempts/5`, blocked);
+  route("/fixture/rerun/501", {});
+  await saveRoutes();
+  let clock = Date.parse("2026-12-22T22:00:59.999Z");
+  spyOn(Date, "now").mockImplementation(() => clock);
+  const recover = () => ensureCheckRun(new HostedGitHub(policy, "fixture"), sha, ["19.8.10"], "maintenance/18.8.7");
+  await expect(recover()).rejects.toBeInstanceOf(MacosCapacityCooldown);
+  expect((await requests()).some(row => row.key.startsWith("/fixture/rerun/"))).toBe(false);
+  clock++;
+  await expect(recover()).rejects.toThrow("check-run-blocked:action_required:501");
+  expect((await requests()).filter(row => row.key === "/fixture/rerun/501")).toHaveLength(1);
+}, 30000);
+
+function capacityHistory(attempt: number) {
+  const github = new HostedGitHub(policy, "fixture");
+  const responses = new Map<string, unknown>();
+  for (let n = 1; n <= attempt; n++) {
+    const job = capacityJob(n);
+    if (n < attempt) responses.set(`${capacityRoot}/actions/runs/501/attempts/${n}`, workflow({run_attempt: n, conclusion: "failure"}));
+    responses.set(attemptJobs(n), {total_count: 1, jobs: [job]});
+    responses.set(annotations(job.id), [capacityFailure, capacityNotice]);
+  }
+  github.api = async path => {
+    if (!responses.has(path)) throw new Error("github-http-404");
+    return responses.get(path);
+  };
+  const run = {id: 501, attempt, headSha: sha, headBranch: "maintenance/18.8.7", status: "completed", conclusion: "cancelled"};
+  return {responses, run, decide: () => checkRetryDecision(github, run)};
+}
+
+test("six infrastructure reruns are independent of three ordinary attempts", async () => {
+  spyOn(Date, "now").mockReturnValue(Date.parse("2026-12-23T00:00:00Z"));
+  expect(await capacityHistory(6).decide()).toBe("retry");
+  expect(await capacityHistory(7).decide()).toBe("exhausted");
+  const {responses, decide} = capacityHistory(8);
+  for (const n of [1, 8]) responses.set(attemptJobs(n), {total_count: 1, jobs: jobs({run_attempt: n, conclusion: "failure"}).slice(0, 1)});
+  expect(await decide()).toBe("retry");
+  responses.set(attemptJobs(3), {total_count: 2, jobs: [capacityJob(3), jobs({run_attempt: 3, conclusion: "failure"})[0]]});
+  expect(await decide()).toBe("exhausted");
+});
+
+test("a historical timeout with capacity annotations still counts alongside two ordinary failures", async () => {
+  const {responses, decide} = capacityHistory(3);
+  for (const n of [1, 3]) responses.set(attemptJobs(n), {total_count: 2, jobs: jobs({run_attempt: n, conclusion: "failure"})});
+  const path = `${capacityRoot}/actions/runs/501/attempts/2`;
+  expect(await decide()).toBe("retry");
+  for (const patch of [{conclusion: "timed_out"}, {status: "in_progress"}, {head_sha: otherSha}, {run_attempt: 1}]) {
+    responses.set(path, workflow({run_attempt: 2, conclusion: "cancelled", ...patch}));
+    expect(await decide()).toBe("exhausted");
+  }
+  responses.delete(path);
+  expect(await decide()).toBe("exhausted");
+});
+
+test("incomplete, mixed or foreign evidence spends the ordinary budget instead of deferring", async () => {
+  spyOn(Date, "now").mockReturnValue(Date.parse(capacityTime));
+  const {responses, run, decide} = capacityHistory(3);
+  responses.delete(attemptJobs(1));
+  responses.delete(attemptJobs(2));
+  expect(await decide()).toBe("deferred");
+  run.conclusion = "timed_out";
+  expect(await decide()).toBe("exhausted");
+  run.conclusion = "cancelled";
+  for (const patch of [{id: 0}, {run_id: 502}, {run_attempt: 2}, {head_sha: otherSha}, {status: "queued"}, {conclusion: "failure"},
+    {labels: ["ubuntu-latest"]}, {name: "check (ubuntu-latest, 19.8.10)"}, {runner_id: 42}, {runner_name: "assigned"},
+    {steps: [{}]}, {steps: undefined}, {completed_at: "not a date"}]) {
+    responses.set(attemptJobs(3), {total_count: 1, jobs: [{...capacityJob(3), ...patch}]});
+    expect(await decide()).toBe("exhausted");
+  }
+  for (const rows of [[capacityJob(3)], [capacityJob(3), capacityJob(3)], [capacityJob(3), jobs({run_attempt: 3, conclusion: "failure"})[0]]]) {
+    responses.set(attemptJobs(3), {total_count: 2, jobs: rows});
+    expect(await decide()).toBe("exhausted");
+  }
+  responses.set(attemptJobs(3), {total_count: 1, jobs: [capacityJob(3)]});
+  for (const notes of [[capacityFailure], [capacityNotice], [capacityFailure, {...capacityNotice, path: "test.ts"}],
+    [capacityFailure, capacityNotice, {...capacityFailure, message: "another failure"}],
+    [capacityNotice, {...capacityFailure, annotation_level: "warning"}], [capacityFailure, {...capacityNotice, message: "capacity"}]]) {
+    responses.set(annotations(903), notes);
+    expect(await decide()).toBe("exhausted");
+  }
+  responses.delete(annotations(903));
+  expect(await decide()).toBe("exhausted");
+});
 
 test("HTTP attempt three remains exhausted after a new controller starts", async () => {
   await fixture();

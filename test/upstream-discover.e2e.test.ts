@@ -42,6 +42,7 @@ async function fixture() {
   const { promise: cancellation, resolve: bodyCancelled } = Promise.withResolvers<void>();
   let pulls: unknown[] = []; let runs: Record<string, unknown>[] = []; let originInvalid = false;
   let identity: MaintenanceIdentity | undefined;
+  let capacityCompletedAt: string | undefined;
   const requests: { method: string; path: string }[] = [];
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
     const url = new URL(request.url); const path = decodeURIComponent(url.pathname); requests.push({ method: request.method, path });
@@ -58,6 +59,21 @@ async function fixture() {
     if (path === api + "/pulls") return Response.json(pulls);
     if (path === api + "/releases") return Response.json(identity ? [{ tag_name: `v${identity.releaseVersion}`, target_commitish: base, draft: true, prerelease: false, assets: [] }] : []);
     if (path === api + "/actions/runs") return Response.json({ workflow_runs: runs });
+    const historicalAttempt = path.match(/\/actions\/runs\/501\/attempts\/(\d+)$/)?.[1];
+    if (capacityCompletedAt && historicalAttempt && Number(historicalAttempt) < Number(runs[0]!.run_attempt)) {
+      return Response.json({ ...runs[0], run_attempt: Number(historicalAttempt), status: "completed", conclusion: "failure" });
+    }
+    const attempt = path.match(/\/actions\/runs\/501\/attempts\/(\d+)\/jobs$/)?.[1];
+    if (attempt) {
+      const job = { id: 700 + Number(attempt), run_id: 501, run_attempt: Number(attempt), head_sha: runs[0]!.head_sha, name: "check (macos-15, 18.13.4)", labels: ["macos-15"], status: "completed", completed_at: capacityCompletedAt ?? "2026-10-28T00:00:00Z" };
+      return Response.json({ total_count: 1, jobs: [capacityCompletedAt
+        ? { ...job, conclusion: "cancelled", runner_id: 0, runner_name: "", steps: [] }
+        : { ...job, conclusion: "failure", runner_id: 12, runner_name: "hosted", steps: [{ name: "test", conclusion: "failure" }] }] });
+    }
+    if (capacityCompletedAt && /\/check-runs\/70[1-4]\/annotations$/.test(path)) return Response.json([
+      { path: ".github", annotation_level: "failure", message: "The job was not acquired by Runner of type hosted even after multiple attempts" },
+      { path: ".github", annotation_level: "notice", message: "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times." },
+    ]);
     if (path.endsWith("/actions/workflows/upstream-watch.yml/runs")) return Response.json({ total_count: 0, workflow_runs: [] });
     if (identity && path === api + `/actions/runs/${identity.runId}/attempts/1`) return Response.json({ id: Number(identity.runId), run_attempt: 1, path: originInvalid ? ".github/workflows/other.yml" : ".github/workflows/upstream-watch.yml", event: "schedule", head_branch: "main", head_sha: identity.baseSha, repository: { full_name: policy.repository } });
     if (identity && path === api + `/actions/runs/${identity.runId}/attempts/1/jobs`) return Response.json({ jobs: [{ name: "verify", run_id: Number(identity.runId), head_sha: identity.baseSha, status: "completed", conclusion: "success" }] });
@@ -80,7 +96,7 @@ async function fixture() {
     const value = String(url);
     return fetch(value.startsWith("https://registry.npmjs.org/") ? server.url.href + "npm/" + value.slice("https://registry.npmjs.org/".length) : url, init);
   }) as typeof globalThis.fetch);
-  const environment = Object.fromEntries(["MAINTENANCE_PAUSED", "RETRY_BLOCKED", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"].map(key => [key, process.env[key]]));
+  const environment = Object.fromEntries(["MAINTENANCE_PAUSED", "RETRY_BLOCKED", "GITHUB_EVENT_NAME", "GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY"].map(key => [key, process.env[key]]));
   for (const key of Object.keys(environment)) delete process.env[key];
   cleanup.push(() => { for (const [key, value] of Object.entries(environment)) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
   const github = new HostedGitHub(policy, "fixture-token");
@@ -92,6 +108,8 @@ async function fixture() {
     missingNative() { nativeMissing = true; },
     oversize() { oversized = true; }, redirect() { redirected = true; }, cancelled: () => cancelled, cancellation,
     originInvalid() { originInvalid = true; }, clearPulls() { pulls = []; runs = []; },
+    capacity(completedAt: string) { capacityCompletedAt = completedAt; },
+    anotherPull() { pulls.push({ ...pulls[0] as object, number: 2 }); },
     legacyMerged(body = "legacy manual upgrade", headRepository = policy.repository) {
       const head = git(repo, "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"), "-p", base, "-m", "legacy candidate");
       const merge = git(repo, "commit-tree", git(repo, "rev-parse", "HEAD^{tree}"), "-p", base, "-p", head, "-m", "legacy merge");
@@ -226,6 +244,27 @@ for (const options of [{ attempt: 3 }, { duplicate: true }, { foreign: true }, {
   const f = await fixture(); f.pending(options);
   await expect(f.discover()).rejects.toThrow(options.attempt ? "candidate-checks-retries-exhausted:501" : options.conclusion ? "check-run-blocked" : options.foreign ? "check-run-binding-invalid:501" : "check-run-ambiguous:");
   expect(f.requests.every(request => request.method === "GET")).toBe(true);
+});
+
+test("manual retry cannot bypass macOS capacity cooldown or turn four cancellations into exhaustion", async () => {
+  const f = await fixture();
+  f.pending({ attempt: 4, conclusion: "cancelled" });
+  process.env.GITHUB_EVENT_NAME = "workflow_dispatch";
+  process.env.RETRY_BLOCKED = "true";
+  f.capacity(new Date(Date.now() - 30 * 60_000).toISOString());
+  expect(await f.discover()).toEqual({ mode: "deferred", reason: "macos-capacity-cooldown", candidateVersion: "18.13.4", baseSha: git(f.repo, "rev-parse", "HEAD") });
+  f.capacity(new Date(Date.now() - 61 * 60_000).toISOString());
+  expect(await f.discover()).toMatchObject({ mode: "resume", candidateVersion: "18.13.4" });
+  expect(f.requests.some(request => request.path.startsWith("/npm/"))).toBe(false);
+  expect(f.requests.every(request => request.method === "GET")).toBe(true);
+});
+
+test("macOS cooldown cannot hide a second unfinished maintenance PR", async () => {
+  const f = await fixture();
+  f.pending({ conclusion: "cancelled" });
+  f.capacity(new Date(Date.now() - 10 * 60_000).toISOString());
+  f.anotherPull();
+  await expect(f.discover()).rejects.toThrow("multiple-unfinished-maintenance-candidates");
 });
 
 test("active last-budget attempt is resumed and never rerun by discovery", async () => {

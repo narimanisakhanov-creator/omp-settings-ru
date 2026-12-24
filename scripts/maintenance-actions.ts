@@ -8,6 +8,7 @@ import { prepareCandidate, PreparationError } from "./maintenance/actions-candid
 import { snapshotValue } from "./maintenance/snapshots";
 import { verifyCandidate } from "./maintenance/actions-verify";
 import { publishCandidate, finalizeCandidate } from "./maintenance/actions-publish";
+import { checkRetryDecision, MacosCapacityCooldown } from "./maintenance/check-recovery";
 import { parseCatalogJSON, CATALOG_PATH } from "./maintenance/catalog";
 import type { ControllerPolicy } from "./maintenance/contracts";
 import { translateCandidate } from "./maintenance/translate";
@@ -15,7 +16,7 @@ import { requestModelJSON, ModelRequestError } from "./maintenance/model";
 import { selectFixedHostAsset } from "./ci/prepare-host";
 import { SUPPORTED_HOSTS, validateSupportedHostsManifest } from "./maintenance/paths";
 import { pendingWindowVersions, selectUpstreamWindow } from "./maintenance/upstream-window";
-import { preparationDebt, classifyOutcomeReason, sanitizeOutcomeReason, TRANSLATION_COOLDOWN, type OutcomeStage } from "./maintenance/outcome";
+import { preparationDebt, classifyOutcomeReason, sanitizeOutcomeReason, MACOS_CAPACITY_COOLDOWN, TRANSLATION_COOLDOWN, type OutcomeStage } from "./maintenance/outcome";
 import { diagnostic } from "./maintenance/diagnostics";
 
 const REGISTRY_LIMIT = 32 * 1024 * 1024;
@@ -73,6 +74,7 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
   if (paused === "true") return { mode: "blocked", baseSha, reason: "maintenance-paused" };
   if (requested && !stableVersion.test(requested)) throw new Error("requested-stable-version-required");
   const pending: string[] = [];
+  let capacityDeferred = false;
   diagnostic("discover.pending-candidates", { phase: "start" });
   for (const { pr, identity } of await github.ownedPulls()) {
     const release = await github.checks.releaseState(`v${identity.releaseVersion}`);
@@ -115,7 +117,12 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
         if (!["queued", "in_progress", "waiting", "pending", "requested", "completed"].includes(String(run.status))) throw new Error(`check-run-binding-invalid:${String(run.id)}`);
         if (run.status === "completed" && run.conclusion !== "success") {
           if (!["failure", "cancelled", "timed_out"].includes(String(run.conclusion))) throw new Error(`check-run-blocked:${String(run.conclusion)}:${String(run.id)}`);
-          if (Number(run.run_attempt) >= 3) throw new Error(`candidate-checks-retries-exhausted:${String(run.id)}`);
+          const decision = await checkRetryDecision(github, {
+            id: Number(run.id), attempt: Number(run.run_attempt), status: run.status,
+            conclusion: String(run.conclusion), headSha: sha, headBranch: branch,
+          });
+          if (decision === "exhausted") throw new Error(`candidate-checks-retries-exhausted:${String(run.id)}`);
+          capacityDeferred = decision === "deferred";
         }
       }
     }
@@ -123,6 +130,7 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
     diagnostic("discover.pending-candidate", { version: identity.upstreamVersion, releaseVersion: identity.releaseVersion, producerRunId: identity.runId, merged, baseDrift });
   }
   if (pending.length > 1) throw new Error("multiple-unfinished-maintenance-candidates");
+  if (capacityDeferred) return { mode: "deferred", reason: MACOS_CAPACITY_COOLDOWN, candidateVersion: pending[0]!, baseSha };
   if (pending.length) return { mode: "resume", candidateVersion: pending[0]!, baseSha };
 
   const pkg = asRecord(parseStrictJSON(git(checkout, ["show", `${baseSha}:package.json`])));
@@ -266,8 +274,13 @@ async function main(): Promise<void> {
     const github = new HostedGitHub(policy, token);
     if (command === "publish-candidate") await publishCandidate(checkout, resolve(option(args, "--bundle") ?? ""), github, process.env.MAINTENANCE_ARTIFACT_ID ?? "");
     else {
-      const outcome = await finalizeCandidate(checkout, option(args, "--version") ?? "", github);
-      if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `outcome=${outcome}\n`);
+      try {
+        const outcome = await finalizeCandidate(checkout, option(args, "--version") ?? "", github);
+        if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `outcome=${outcome}\n`);
+      } catch (error) {
+        if (!(error instanceof MacosCapacityCooldown)) throw error;
+        if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `outcome=deferred\nreason=${MACOS_CAPACITY_COOLDOWN}\nretryable=false\n`);
+      }
     }
   }
 }
