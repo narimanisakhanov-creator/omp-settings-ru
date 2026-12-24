@@ -7,7 +7,7 @@
 <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest"><img src="https://img.shields.io/github/v/release/narimanisakhanov-creator/omp-settings-ru?label=release&color=bd3a80" alt="Release"></a>
 <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml"><img src="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml/badge.svg?branch=main" alt="CI"></a>
 <!-- omp-badges:start -->
-<img src="https://img.shields.io/badge/OMP-19.8.11--19.8.13-8a2be2" alt="OMP 19.8.11, 19.8.12, 19.8.13">
+<img src="https://img.shields.io/badge/OMP-19.8.12--19.8.14-8a2be2" alt="OMP 19.8.12, 19.8.13, 19.8.14">
 <!-- omp-badges:end -->
 <!-- omp-coverage:start -->
 <img src="https://img.shields.io/badge/перевод-548%2F548_(100%25)-brightgreen" alt="Покрытие каталога 548/548">
@@ -67,9 +67,9 @@ omp plugin install omp-settings-ru@omp-settings-ru
 
 | OMP | Windows | Linux | macOS |
 | --- | ---: | ---: | ---: |
-| 19.8.11 | 548/548 | 548/548 | 548/548 |
 | 19.8.12 | 548/548 | 548/548 | 548/548 |
 | 19.8.13 | 548/548 | 548/548 | 548/548 |
+| 19.8.14 | 548/548 | 548/548 | 548/548 |
 
 Для установленной версии сверяйтесь с [выпуском](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest). Вне таблицы полное покрытие не гарантируется.
 [Манифест](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/test/fixtures/host-snapshots/supported-hosts.json) · [Проверки CI](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/.github/workflows/check.yml) · [Как проверяется панель](CONTRIBUTING.md#матрица-и-peer-диапазон)
