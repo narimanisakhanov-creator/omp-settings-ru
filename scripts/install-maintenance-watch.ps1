@@ -1,13 +1,13 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs (or removes) the hourly omp-settings-ru maintenance watcher task.
+    Installs (or removes) the omp-settings-ru maintenance watcher task.
 
 .DESCRIPTION
     The installer resolves absolute tool paths once, verifies that the accepted `main` carries the
     same watcher bytes that would be installed, copies the watcher into
     %LOCALAPPDATA%\omp-settings-ru\maintenance and registers one per-user scheduled task that runs
-    the installed copy every hour.
+    the installed copy every ten minutes.
 
     It never edits a checkout, never runs git commands, never changes execution policy and never
     overwrites a scheduled task that is not its own.
@@ -278,7 +278,7 @@ function Invoke-Install {
         if (-not $selfTest.Stdout.Contains('"watcher":true')) { throw 'watcher-runtime-unavailable' }
 
         $action = New-ScheduledTaskAction -Execute $powershellPath -Argument $arguments
-        $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Hours 1)
+        $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 10)
         $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun:$false
         $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
         Register-ScheduledTask -TaskName $script:TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null

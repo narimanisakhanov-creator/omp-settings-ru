@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { canStartPreparation, classifyOutcomeReason, outcomeArtifactName, outcomeFromJobs, parseOutcome, sanitizeOutcomeReason } from "../scripts/maintenance/outcome";
 
 const baseSha = "a".repeat(40);
@@ -97,6 +100,74 @@ test("macOS capacity waits survive collection without spending or resetting prep
   }
   expect(outcomeFromJobs({ ...common, mode: "resume", publish: { ...publish, result: "failure" } })).toMatchObject({ outcome: "blocked" });
   expect(outcomeFromJobs({ ...common, mode: "resume", publish: { ...publish, reason: "unknown" } })).toMatchObject({ outcome: "blocked" });
+});
+
+test("only a capacity deferral accepts an optional integer retry deadline", () => {
+  const legacy = { ...blocked(false), stage: "publish", outcome: "deferred", reason: "macos-capacity-cooldown" } as const;
+  expect(parseOutcome(legacy)).toEqual(legacy);
+  const retryAt = 1797976860123;
+  const retrySha = "b".repeat(40);
+  expect(parseOutcome({ ...legacy, retryAt }).retrySha).toBeUndefined();
+  expect(() => parseOutcome({ ...legacy, retrySha })).toThrow("maintenance-outcome-invalid");
+  for (const invalid of [null, 123, "b".repeat(39), "z".repeat(40), retrySha + "\nextra=bad"]) {
+    expect(() => parseOutcome({ ...legacy, retryAt, retrySha: invalid })).toThrow("maintenance-outcome-invalid");
+  }
+  for (const invalid of [null, "1797976860123", 0, -1, retryAt + 0.5, Number.MAX_SAFE_INTEGER + 1]) {
+    expect(() => parseOutcome({ ...legacy, retryAt: invalid })).toThrow("maintenance-outcome-invalid");
+  }
+  for (const invalid of [blocked(false), { ...legacy, outcome: "blocked" }, { ...legacy, stage: "discover", reason: "translation-access-cooldown" }]) {
+    expect(() => parseOutcome({ ...invalid, retryAt })).toThrow("maintenance-outcome-invalid");
+  }
+  for (const retry_at of ["1e12", " 123", "0123", "123\nother=bad"]) {
+    expect(() => outcomeFromJobs({ baseSha, candidateVersion: "18.13.4", mode: "deferred", discover: { result: "success", reason: legacy.reason, retry_at } })).toThrow("maintenance-outcome-invalid");
+  }
+});
+
+test("collector forwards the original discovery or finalize deadline to artifact and workflow only during cooldown", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "maintenance-deadline-"));
+  try {
+    const reason = "macos-capacity-cooldown";
+    const retry_at = "1797976860123";
+    const retry_sha = "b".repeat(40);
+    for (const mode of ["deferred", "prepare", "resume", "no-work"]) {
+      const output = join(cwd, mode);
+      const discover = { result: "success", outputs: { base: baseSha, version: "18.13.4", mode, ...(mode === "deferred" ? { reason, retry_at, retry_sha } : {}) } };
+      const publish = { result: "success", outputs: { outcome: "deferred", reason, retry_at, retry_sha } };
+      const needs = mode === "prepare" || mode === "resume" ? { discover, publish } : { discover };
+      const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "../scripts/maintenance/outcome.ts")], {
+        cwd, env: { OUTCOME_NEEDS: JSON.stringify(needs), GITHUB_OUTPUT: output },
+      });
+      expect(result.exitCode).toBe(0);
+      const outcome = parseOutcome(await Bun.file(join(cwd, "maintenance-outcome.json")).json());
+      const lines = (await Bun.file(output).text()).split("\n");
+      if (mode === "no-work") {
+        expect(outcome.retryAt).toBeUndefined();
+        expect(lines.some(line => line.startsWith("retry_"))).toBe(false);
+      } else {
+        expect(outcome).toMatchObject({ stage: mode === "deferred" ? "discover" : "publish", retryAt: 1797976860123 });
+        expect(lines).toContain(`retry_at=${retry_at}`);
+        expect(outcome.retrySha).toBe(retry_sha);
+        expect(lines).toContain(`retry_sha=${retry_sha}`);
+      }
+    }
+  } finally { await rm(cwd, { recursive: true, force: true }); }
+});
+
+test("collector emits a durable rerun marker only for a bound publish timeout", async () => {
+  const cwd = await mkdtemp(join(tmpdir(), "maintenance-rerun-"));
+  try {
+    for (const reason of ["check-rerun-not-started:501:4", "check-rerun-not-started:501", "check-rerun-unconfirmed:501:4"]) {
+      const output = join(cwd, "output");
+      const needs = { discover: { result: "success", outputs: { base: baseSha, version: "18.13.4", mode: "resume" } }, publish: { result: "failure", outputs: { reason } } };
+      const result = Bun.spawnSync([process.execPath, join(import.meta.dir, "../scripts/maintenance/outcome.ts")], {
+        cwd, env: { OUTCOME_NEEDS: JSON.stringify(needs), GITHUB_OUTPUT: output },
+      });
+      expect(result.exitCode).toBe(0);
+      const markers = (await Bun.file(output).text()).split("\n").filter(line => line.startsWith("rerun_guard="));
+      expect(markers).toEqual(reason === "check-rerun-not-started:501:4" ? ["rerun_guard=check-rerun-not-started-501-4"] : []);
+      await rm(output);
+    }
+  } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 
 test("writer preserves typed failure and release/retirement distinction", () => {

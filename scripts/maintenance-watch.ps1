@@ -488,18 +488,16 @@ function Select-StableWindow {
     return @($ordered | Select-Object -Last $take)
 }
 
-function Test-WithinMinutes {
-    param($Timestamp, [int]$Minutes)
-    if (-not ($Timestamp -is [string])) { return $false }
-    if ([string]::IsNullOrWhiteSpace($Timestamp)) { return $false }
+function Get-WatchTimestamp {
+    param($Timestamp)
+    if ($Timestamp -is [datetime]) { return $Timestamp.ToUniversalTime() }
+    if ($Timestamp -isnot [string] -or [string]::IsNullOrWhiteSpace($Timestamp)) { return }
     $value = [DateTime]::MinValue
     $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
-    if (-not [DateTime]::TryParse($Timestamp, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$value)) { return $false }
-    $elapsed = ((Get-Date).ToUniversalTime() - $value.ToUniversalTime()).TotalMinutes
-    return ($elapsed -lt $Minutes)
+    if ([DateTime]::TryParse($Timestamp, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$value)) { return $value }
 }
 
-function Get-ReleaseVersionFromBody {
+function Get-ReleaseIdentityFromBody {
     param([string]$Body)
     if ([string]::IsNullOrEmpty($Body)) { return $null }
     $begin = '<!-- omp-maintenance:v1 -->'
@@ -514,7 +512,7 @@ function Get-ReleaseVersionFromBody {
     try { $identity = ConvertFrom-Json -InputObject ($Body.Substring($payloadStart, $finish - $payloadStart).Trim()) } catch { throw 'maintenance-pr-payload-invalid' }
     $releaseVersion = Get-PropertyValue $identity 'releaseVersion'
     if ($releaseVersion -isnot [string] -or $releaseVersion -notmatch $script:StablePattern) { throw 'maintenance-pr-payload-invalid' }
-    return $releaseVersion
+    return $identity
 }
 
 function New-TickDetails {
@@ -550,41 +548,65 @@ function Get-OwnedCandidateState {
         $baseRepository = Get-PropertyValue $base 'repo'
         $headRepository = Get-PropertyValue (Get-PropertyValue $pull 'head') 'repo'
         if ([string](Get-PropertyValue $baseRepository 'full_name') -ne $Config.Repository -or [string](Get-PropertyValue $headRepository 'full_name') -ne $Config.Repository -or [string]$author -ne $ControllerLogin -or [string]$authorType -ne 'User' -or $baseReference -ne 'main') { throw 'maintenance-pr-ownership-conflict' }
-        if ($null -eq $mergedAt) { [void]$pending.Add('open'); continue }
-        $releaseVersion = Get-ReleaseVersionFromBody -Body ([string](Get-PropertyValue $pull 'body'))
-        if ($null -eq $releaseVersion) { continue }
+        $candidate = [pscustomobject]@{ Ref = $reference; MergeSha = $null; PriorBase = $null }
+        if ($null -eq $mergedAt) { [void]$pending.Add($candidate); continue }
+        $identity = Get-ReleaseIdentityFromBody -Body ([string](Get-PropertyValue $pull 'body'))
+        if ($null -eq $identity) { continue }
+        $releaseVersion = $identity.releaseVersion
+        $candidate.MergeSha = Get-PropertyValue $pull 'merge_commit_sha'
+        $candidate.PriorBase = Get-PropertyValue $identity 'baseSha'
         $releaseText = Invoke-GhApi -Path ('repos/{0}/releases/tags/v{1}' -f $Config.Repository, $releaseVersion) -AllowNotFound
-        if ($null -eq $releaseText) { [void]$pending.Add('unreleased'); continue }
+        if ($null -eq $releaseText) { [void]$pending.Add($candidate); continue }
         $release = ConvertFrom-Json -InputObject $releaseText
         $published = $null -ne (Get-PropertyValue $release 'published_at')
         $tagName = [string](Get-PropertyValue $release 'tag_name')
         if ((Get-PropertyValue $release 'draft') -ne $false -or -not $published -or $tagName -ne ('v' + $releaseVersion)) {
-            [void]$pending.Add('unreleased')
+            [void]$pending.Add($candidate)
         }
     }
     if ($pending.Count -gt 1) { throw 'multiple-owned-candidates' }
-    return $pending.Count
+    if ($pending.Count -eq 1) { return $pending[0] }
 }
 
-function Get-DurableBlock {
-    param([pscustomobject]$Config, $Runs, [string]$BaseSha)
+function Get-DispatchGuard {
+    param([pscustomobject]$Config, $Runs, [string]$BaseSha, $Candidate)
     if ([string]::IsNullOrEmpty($BaseSha)) { return }
+    $priorBase = $null
+    if ($null -ne $Candidate -and $Candidate.MergeSha -ceq $BaseSha -and
+        $Candidate.PriorBase -is [string] -and $Candidate.PriorBase -cmatch '^[0-9a-f]{40}$' -and $Candidate.PriorBase -cne $BaseSha) {
+        $priorBase = $Candidate.PriorBase
+    }
     $newest = $null
     $newestAt = $null
+    $prior = $null
+    $priorAt = $null
+    $missingTime = $false
     foreach ($run in @($Runs)) {
-        if ([string](Get-PropertyValue $run 'head_sha') -ne $BaseSha) { continue }
+        $headSha = [string](Get-PropertyValue $run 'head_sha')
+        if ($headSha -cne $BaseSha -and (-not $priorBase -or $headSha -cne $priorBase)) { continue }
         if ([string](Get-PropertyValue $run 'status') -ne 'completed') { continue }
-        $at = $null
-        $stamp = [string](Get-PropertyValue $run 'created_at')
-        if (-not [string]::IsNullOrEmpty($stamp)) {
-            $parsed = [datetimeoffset]::MinValue
-            if ([datetimeoffset]::TryParse($stamp, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal, [ref]$parsed)) { $at = $parsed }
+        $at = Get-WatchTimestamp (Get-PropertyValue $run 'created_at')
+        if ($null -eq $at) { $missingTime = $true }
+        if ($headSha -cne $BaseSha) {
+            if ($at -gt $priorAt) { $prior = $run; $priorAt = $at }
+            continue
         }
         if ($null -eq $newest) { $newest = $run; $newestAt = $at; continue }
         if ($null -eq $at) { continue }
         if ($null -eq $newestAt -or $at -gt $newestAt) { $newest = $run; $newestAt = $at }
     }
-    if ($null -eq $newest) { return }
+    if ($null -ne $newest) {
+        $current = Read-RunGuard $Config $newest $newestAt $BaseSha $Candidate $missingTime
+        if ($null -ne $current -and $current.Block) { return $current }
+        if ($missingTime -or $priorAt -le $newestAt) { return $current }
+    }
+    if ($null -ne $prior -and -not $missingTime) {
+        return Read-RunGuard $Config $prior $priorAt $BaseSha $Candidate $false
+    }
+}
+
+function Read-RunGuard {
+    param($Config, $newest, $newestAt, $BaseSha, $Candidate, $missingTime)
     $runId = [string](Get-PropertyValue $newest 'id')
     if ($runId -notmatch '^[1-9][0-9]{0,19}$') { return }
     $attempt = [string](Get-PropertyValue $newest 'run_attempt')
@@ -605,7 +627,33 @@ function Get-DurableBlock {
         $outcome = $null
         try { $outcome = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) } catch { return }
         if ($null -eq $outcome) { return }
-        if ([string](Get-PropertyValue $outcome 'outcome') -ne 'blocked') { return }
+        if ([string](Get-PropertyValue $outcome 'outcome') -ceq 'deferred') {
+            # Only a successful, fully bound attempt may replace the ordinary POST cooldown.
+            if ($null -eq $Candidate -or $missingTime -or
+                (Get-PropertyValue $newest 'conclusion') -cne 'success' -or
+                (Get-PropertyValue $newest 'event') -cnotin @('schedule', 'workflow_dispatch') -or
+                (Get-PropertyValue $newest 'head_branch') -cne $Config.Branch -or
+                (Get-PropertyValue $newest 'path') -cne ('.github/workflows/' + $Config.Workflow) -or
+                (Get-PropertyValue (Get-PropertyValue $newest 'repository') 'full_name') -ne $Config.Repository -or
+                -not (Get-PropertyValue $newest 'run_attempt')) { return }
+            $retryAt = Get-PropertyValue $outcome 'retryAt'
+            $retryable = Get-PropertyValue $outcome 'retryable'
+            $version = Get-PropertyValue $outcome 'candidateVersion'
+            $schema = Get-PropertyValue $outcome 'schemaVersion'
+            if (($schema -isnot [int] -and $schema -isnot [long]) -or $schema -ne 1 -or
+                (Get-PropertyValue $outcome 'baseSha') -cne $newest.head_sha -or
+                ($newest.head_sha -cne $BaseSha -and ((Get-PropertyValue $outcome 'stage') -cne 'publish' -or
+                    (Get-PropertyValue $outcome 'retrySha') -cne $BaseSha)) -or
+                (Get-PropertyValue $outcome 'reason') -cne 'macos-capacity-cooldown' -or
+                (Get-PropertyValue $outcome 'stage') -cnotin @('discover', 'publish') -or
+                $version -isnot [string] -or $version -notmatch $script:StablePattern -or $Candidate.Ref -cne ('upgrade/omp-' + $version) -or
+                $retryable -isnot [bool] -or $retryable -or $null -ne (Get-PropertyValue $outcome 'retryBlocked') -or
+                $null -ne (Get-PropertyValue $outcome 'ordinaryFailures') -or
+                $retryAt -isnot [long] -or $retryAt -le ([datetimeoffset]$newestAt).ToUnixTimeMilliseconds() -or
+                $retryAt -gt [datetimeoffset]::MaxValue.ToUnixTimeMilliseconds()) { return }
+            return [pscustomobject]@{ Block = $null; Created = $newestAt; RetryAt = $retryAt; Run = $newest }
+        }
+        if ($newest.head_sha -cne $BaseSha -or [string](Get-PropertyValue $outcome 'outcome') -ne 'blocked') { return }
         if ((Get-PropertyValue $outcome 'retryable') -ne $false) { return }
         # Only a code travels out of the artifact: the same alphabet the log writer keeps.
         $reason = [string](Get-PropertyValue $outcome 'reason')
@@ -615,7 +663,7 @@ function Get-DurableBlock {
             [string](Get-PropertyValue $outcome 'baseSha') -ceq $BaseSha -and
             [string](Get-PropertyValue $outcome 'stage') -ceq 'translate' -and
             $reason -cin @('model-http-402', 'model-http-403')) { return }
-        return ('outcome-blocked:' + $reason)
+        return [pscustomobject]@{ Block = 'outcome-blocked:' + $reason }
     }
     finally {
         if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue }
@@ -741,10 +789,10 @@ function Invoke-WatchTick {
         $state.latest = $latest
         $state.baseSha = $baseSha
 
-        $pendingCount = Get-OwnedCandidateState -Config $Config -ControllerLogin $controllerLogin
+        $candidate = Get-OwnedCandidateState -Config $Config -ControllerLogin $controllerLogin
 
         $needsDispatch = $false
-        if ($pendingCount -gt 0) {
+        if ($candidate) {
             $needsDispatch = $true
             $details.reason = 'owned-candidate-pending'
         }
@@ -757,35 +805,58 @@ function Invoke-WatchTick {
             $details.reason = 'main-pin-mismatch'
         }
 
-        if ($needsDispatch) {
-            $blockReason = Get-DurableBlock -Config $Config -Runs $runs -BaseSha $baseSha
-            if ($null -ne $blockReason) {
-                $state.decision = 'blocked'
-                $details.reason = $blockReason
-                return New-TickResult 'blocked' 0 $state $details
-            }
-        }
-
         if (-not $needsDispatch) {
             $state.decision = 'no-work'
             return New-TickResult 'no-work' 0 $state $details
         }
 
+        $guard = Get-DispatchGuard -Config $Config -Runs $runs -BaseSha $baseSha -Candidate $candidate
+        if ($null -ne $guard -and $guard.Block) {
+            $state.decision = 'blocked'
+            $details.reason = $guard.Block
+            return New-TickResult 'blocked' 0 $state $details
+        }
+        $now = [datetimeoffset]::UtcNow
+        # State and GitHub creation times have second precision. A new intent must be
+        # strictly distinguishable from the one already consumed by this run.
+        if ($null -ne $guard -and ($now.ToUnixTimeMilliseconds() -lt $guard.RetryAt -or
+            ($now.UtcDateTime - $guard.Created).TotalSeconds -lt 1)) {
+            $state.decision = 'cooldown'
+            $details.reason = 'macos-capacity-cooldown'
+            return New-TickResult 'cooldown' 0 $state $details
+        }
+
+        $cutoff = $now.UtcDateTime.AddMinutes(-$script:CooldownMinutes)
         $recent = $false
         foreach ($run in $runs) {
-            if (Test-WithinMinutes -Timestamp (Get-PropertyValue $run 'created_at') -Minutes $script:CooldownMinutes) { $recent = $true; break }
+            $created = Get-WatchTimestamp (Get-PropertyValue $run 'created_at')
+            if ($created -le $cutoff) { continue }
+            if ($null -ne $guard -and ($created -lt $guard.Created -or (Get-PropertyValue $run 'id') -eq $guard.Run.id)) { continue }
+            $recent = $true
+            break
         }
         if ($recent) {
             $state.decision = 'cooldown'
             $details.reason = 'recent-run'
             return New-TickResult 'cooldown' 0 $state $details
         }
-        if (Test-WithinMinutes -Timestamp $state.lastIntentAt -Minutes $script:CooldownMinutes) {
+        $intent = Get-WatchTimestamp $state.lastIntentAt
+        $sent = Get-WatchTimestamp $state.lastDispatchAt
+        if ($null -ne $guard) {
+            # The acknowledged POST can straddle GitHub's created_at. Never grant a grace
+            # period to a new intent, an unpaired dispatch, or a scheduled run.
+            if ($null -ne $intent -and $intent -le $guard.Created -and $sent -gt $guard.Created -and
+                $guard.Run.event -ceq 'workflow_dispatch' -and ($sent - $intent).TotalMilliseconds -le $script:GhTimeoutMs) {
+                $sent = $null
+            }
+            if ($guard.Created -gt $cutoff) { $cutoff = $guard.Created }
+        }
+        if ($intent -gt $cutoff) {
             $state.decision = 'cooldown'
             $details.reason = 'recent-intent'
             return New-TickResult 'cooldown' 0 $state $details
         }
-        if (Test-WithinMinutes -Timestamp $state.lastDispatchAt -Minutes $script:CooldownMinutes) {
+        if ($sent -gt $cutoff) {
             $state.decision = 'cooldown'
             $details.reason = 'recent-dispatch'
             return New-TickResult 'cooldown' 0 $state $details
@@ -799,7 +870,8 @@ function Invoke-WatchTick {
         }
         Save-WatchState -Root $Root -State $state
 
-        $dispatch = Invoke-GhRaw -GhArguments @('workflow', 'run', $Config.Workflow, '--repo', $Config.Repository, '--ref', $Config.Branch)
+        $target = if ($null -ne $guard) { 'upstream-tick.yml' } else { $Config.Workflow }
+        $dispatch = Invoke-GhRaw -GhArguments @('workflow', 'run', $target, '--repo', $Config.Repository, '--ref', $Config.Branch)
         if ($dispatch.TimedOut) { throw 'dispatch-uncertain' }
         if ($dispatch.Code -eq 0) {
             $state.lastDispatchAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')

@@ -1,7 +1,7 @@
 import type { ControllerPolicy } from "./contracts";
 import type { HostedGitHub } from "./actions-github";
 import { asRecord, readNumber, readString } from "./json";
-import { MACOS_CAPACITY_COOLDOWN } from "./outcome";
+import { MACOS_CAPACITY_COOLDOWN, rerunGuardName } from "./outcome";
 
 /**
  * Восстановление обязательного прогона `check.yml` на точном коммите.
@@ -22,7 +22,7 @@ const MAX_CAPACITY_RERUNS = 6;
 const CAPACITY_COOLDOWN_MS = 60 * 60_000;
 
 export class MacosCapacityCooldown extends Error {
-  constructor() { super(MACOS_CAPACITY_COOLDOWN); }
+  constructor(readonly retryAt: number, readonly retrySha: string) { super(MACOS_CAPACITY_COOLDOWN); }
 }
 
 /** Повторный POST не отправляется, пока не истёк этот срок наблюдения за новым attempt. */
@@ -88,7 +88,8 @@ async function capacityCancellation(github: HostedGitHub, run: BoundRun, attempt
       if (job.conclusion === "success") continue;
       if (origin !== attempt || job.conclusion !== "cancelled" || job.runner_id !== 0 || job.runner_name !== ""
         || !Array.isArray(job.steps) || job.steps.length !== 0 || !Array.isArray(job.labels) || job.labels.length !== 1
-        || job.labels[0] !== "macos-15" || !/^check \(macos-15, \d+\.\d+\.\d+\)$/.test(readString(job, "name") ?? "")) return undefined;
+        || (job.labels[0] !== "macos-15" && job.labels[0] !== "macos-26")
+        || !/^check \(macos-15, \d+\.\d+\.\d+\)$/.test(readString(job, "name") ?? "")) return undefined;
       const time = readString(job, "completed_at") ?? "";
       const completed = Date.parse(time);
       if (!Number.isFinite(completed)) return undefined;
@@ -118,11 +119,11 @@ async function capacityCancellation(github: HostedGitHub, run: BoundRun, attempt
   return latest;
 }
 
-export async function checkRetryDecision(github: HostedGitHub, run: BoundRun): Promise<"retry" | "deferred" | "exhausted"> {
+export async function checkRetryDecision(github: HostedGitHub, run: BoundRun): Promise<"retry" | { readonly retryAt: number; readonly retrySha: string } | "exhausted"> {
   if (run.attempt >= MAX_RUN_ATTEMPTS + MAX_CAPACITY_RERUNS) return "exhausted";
   let ordinary = 0;
   let capacity = 0;
-  let lastCancellation: number | undefined;
+  let retryAt: number | undefined;
   for (let attempt = run.attempt; attempt > 0; attempt--) {
     const completed = attempt === run.attempt && run.conclusion === "timed_out"
       ? undefined : await capacityCancellation(github, run, attempt);
@@ -130,13 +131,37 @@ export async function checkRetryDecision(github: HostedGitHub, run: BoundRun): P
       if (++ordinary >= MAX_RUN_ATTEMPTS) return "exhausted";
     } else {
       if (++capacity > MAX_CAPACITY_RERUNS) return "exhausted";
-      if (attempt === run.attempt) lastCancellation = completed;
+      if (attempt === run.attempt) retryAt = completed + CAPACITY_COOLDOWN_MS;
     }
     // Не читаем более старые попытки, если они уже не могут исчерпать ни один бюджет.
     const remaining = attempt - 1;
     if (ordinary + remaining < MAX_RUN_ATTEMPTS && capacity + remaining <= MAX_CAPACITY_RERUNS) break;
   }
-  return lastCancellation !== undefined && Date.now() < lastCancellation + CAPACITY_COOLDOWN_MS ? "deferred" : "retry";
+  return retryAt !== undefined && Date.now() < retryAt ? { retryAt, retrySha: run.headSha } : "retry";
+}
+
+// The controller's base may change after merge. The check run and attempt do not.
+async function assertNoUnconfirmedRerun(github: HostedGitHub, run: BoundRun): Promise<void> {
+  const root = `repos/${github.policy.repository}/actions`;
+  const name = rerunGuardName(run.id, run.attempt);
+  const page = asRecord(await github.api(`${root}/artifacts?name=${name}&per_page=100&page=1`));
+  const artifacts = page?.artifacts;
+  if (!Array.isArray(artifacts) || artifacts.length > 100 || artifacts.length !== page?.total_count) throw new Error("check-rerun-history-incomplete");
+  for (const raw of artifacts) {
+    const artifact = asRecord(raw);
+    const origin = asRecord(artifact?.workflow_run);
+    const id = readNumber(origin, "id");
+    if (artifact?.name !== name || !origin || !id || !Number.isSafeInteger(id) || id < 1) throw new Error("check-rerun-history-invalid");
+    if (origin.head_branch !== "main" || origin.head_repository_id !== origin.repository_id) continue;
+    const producer = asRecord(await github.api(`${root}/runs/${id}`));
+    const repository = asRecord(producer?.repository);
+    if (!producer || producer.id !== id || producer.head_sha !== origin.head_sha || producer.head_branch !== origin.head_branch
+      || repository?.full_name !== github.policy.repository || repository.id !== origin.repository_id
+      || asRecord(producer.head_repository)?.full_name !== github.policy.repository) throw new Error("check-rerun-history-invalid");
+    if (producer.path === ".github/workflows/upstream-watch.yml" && (producer.event === "schedule" || producer.event === "workflow_dispatch")) {
+      throw new Error(`check-rerun-unconfirmed:${run.id}:${run.attempt}`);
+    }
+  }
 }
 
 /** Значение для сводки: только печатаемые символы, ограниченная длина, без управляющих последовательностей. */
@@ -240,8 +265,9 @@ export async function ensureCheckRun(
       throw new Error(`check-run-blocked:${run.conclusion}:${run.id}`);
     }
     const decision = await checkRetryDecision(github, run);
-    if (decision === "deferred") throw new MacosCapacityCooldown();
+    if (typeof decision === "object") throw new MacosCapacityCooldown(decision.retryAt, decision.retrySha);
     if (decision === "exhausted") throw new Error(`candidate-checks-retries-exhausted:${run.id}`);
+    await assertNoUnconfirmedRerun(github, run);
     const summary = await failedJobSummary(github, run);
     await writeSummary(["## Failed required checks", "", ...summary]);
     try {
@@ -265,7 +291,7 @@ export async function ensureCheckRun(
       }
       await Bun.sleep(POLL_INTERVAL_MS);
     }
-    if (!started) throw new Error(`check-rerun-not-started:${run.id}`);
+    if (!started) throw new Error(`check-rerun-not-started:${run.id}:${run.attempt}`);
   }
   throw new Error(lastRun ? `candidate-checks-timeout:${lastRun.id}` : `check-run-missing:${sha}`);
 }
