@@ -67,14 +67,14 @@ async function fetchJSONBounded(url: string): Promise<unknown> {
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
   return parseStrictJSON(new TextDecoder().decode(bytes));
 }
-export interface Discovery { readonly mode: "no-work" | "deferred" | "prepare" | "resume" | "blocked"; readonly candidateVersion?: string; readonly baseSha: string; readonly reason?: string; readonly ordinaryFailures?: 0 | 1 }
+export interface Discovery { readonly mode: "no-work" | "deferred" | "prepare" | "resume" | "blocked"; readonly candidateVersion?: string; readonly baseSha: string; readonly reason?: string; readonly ordinaryFailures?: 0 | 1; readonly retryAt?: number; readonly retrySha?: string }
 export async function discover(checkout: string, baseSha: string, policy: ControllerPolicy, github: HostedGitHub, requested?: string): Promise<Discovery> {
   const paused = process.env.MAINTENANCE_PAUSED;
   if (paused !== undefined && paused !== "" && paused !== "true" && paused !== "false") throw new Error("maintenance-pause-invalid");
   if (paused === "true") return { mode: "blocked", baseSha, reason: "maintenance-paused" };
   if (requested && !stableVersion.test(requested)) throw new Error("requested-stable-version-required");
   const pending: string[] = [];
-  let capacityDeferred = false;
+  let cooldown: { readonly retryAt: number; readonly retrySha: string } | undefined;
   diagnostic("discover.pending-candidates", { phase: "start" });
   for (const { pr, identity } of await github.ownedPulls()) {
     const release = await github.checks.releaseState(`v${identity.releaseVersion}`);
@@ -122,7 +122,7 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
             conclusion: String(run.conclusion), headSha: sha, headBranch: branch,
           });
           if (decision === "exhausted") throw new Error(`candidate-checks-retries-exhausted:${String(run.id)}`);
-          capacityDeferred = decision === "deferred";
+          if (typeof decision === "object") cooldown = decision;
         }
       }
     }
@@ -130,7 +130,7 @@ export async function discover(checkout: string, baseSha: string, policy: Contro
     diagnostic("discover.pending-candidate", { version: identity.upstreamVersion, releaseVersion: identity.releaseVersion, producerRunId: identity.runId, merged, baseDrift });
   }
   if (pending.length > 1) throw new Error("multiple-unfinished-maintenance-candidates");
-  if (capacityDeferred) return { mode: "deferred", reason: MACOS_CAPACITY_COOLDOWN, candidateVersion: pending[0]!, baseSha };
+  if (cooldown) return { mode: "deferred", reason: MACOS_CAPACITY_COOLDOWN, ...cooldown, candidateVersion: pending[0]!, baseSha };
   if (pending.length) return { mode: "resume", candidateVersion: pending[0]!, baseSha };
 
   const pkg = asRecord(parseStrictJSON(git(checkout, ["show", `${baseSha}:package.json`])));
@@ -201,6 +201,7 @@ async function output(discovery: Discovery): Promise<void> {
   diagnostic("discover.decision", { mode: discovery.mode, version: discovery.candidateVersion, baseSha: /^[a-f0-9]{40}$/.test(discovery.baseSha) ? discovery.baseSha : undefined, ordinaryFailures: discovery.ordinaryFailures });
   const reason = discovery.reason ? sanitizeOutcomeReason(discovery.reason) : "none";
   if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `mode=${discovery.mode}\n${discovery.candidateVersion ? `version=${discovery.candidateVersion}\n` : ""}base=${discovery.baseSha}\nreason=${reason}\nretryable=${classifyOutcomeReason(reason, "discover")}\n`);
+  if (process.env.GITHUB_OUTPUT && discovery.retryAt !== undefined) await appendFile(process.env.GITHUB_OUTPUT, `retry_at=${discovery.retryAt}\nretry_sha=${discovery.retrySha}\n`);
   if (process.env.GITHUB_OUTPUT && discovery.ordinaryFailures !== undefined) await appendFile(process.env.GITHUB_OUTPUT, `ordinary_failures=${discovery.ordinaryFailures}\nadmission_attempt=${process.env.GITHUB_RUN_ATTEMPT ?? ""}\n`);
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, `## Hosted maintenance: ${discovery.mode}\n\n${reason === "none" ? discovery.candidateVersion ?? "" : reason}\n`);
 }
@@ -279,7 +280,7 @@ async function main(): Promise<void> {
         if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `outcome=${outcome}\n`);
       } catch (error) {
         if (!(error instanceof MacosCapacityCooldown)) throw error;
-        if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `outcome=deferred\nreason=${MACOS_CAPACITY_COOLDOWN}\nretryable=false\n`);
+        if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `outcome=deferred\nreason=${MACOS_CAPACITY_COOLDOWN}\nretryable=false\nretry_at=${error.retryAt}\nretry_sha=${error.retrySha}\n`);
       }
     }
   }

@@ -123,6 +123,7 @@ async function fixture() {
       pulls = [{ number: 1, state: merge ? "closed" : "open", merged_at: merge ? "2026-10-28T00:00:00Z" : null, merge_commit_sha: merge, draft: false, body: maintenanceBody(identity) + (options.bodySuffix ?? ""), user: { login: policy.controllerLogin, type: policy.controllerType }, base: { ref: "main", repo: { full_name: policy.repository } }, head: { ref: "upgrade/omp-18.13.4", sha: head, repo: { full_name: policy.repository } } }];
       runs = [{ id: 501, run_attempt: options.attempt ?? 1, path: ".github/workflows/check.yml", event: "push", head_sha: merge ?? head, head_branch: merge ? "main" : "upgrade/omp-18.13.4", status: options.active ? "in_progress" : "completed", conclusion: options.active ? null : options.conclusion ?? "failure", repository: { full_name: options.foreign ? "foreign/repository" : policy.repository }, head_repository: { full_name: policy.repository } }];
       if (options.duplicate) runs.push({ ...runs[0] });
+      return merge ?? head;
     },
   };
 }
@@ -246,13 +247,14 @@ for (const options of [{ attempt: 3 }, { duplicate: true }, { foreign: true }, {
   expect(f.requests.every(request => request.method === "GET")).toBe(true);
 });
 
-test("manual retry cannot bypass macOS capacity cooldown or turn four cancellations into exhaustion", async () => {
+for (const merged of [false, true]) test(`manual retry respects capacity cooldown on the exact ${merged ? "merge" : "candidate"} SHA`, async () => {
   const f = await fixture();
-  f.pending({ attempt: 4, conclusion: "cancelled" });
+  const retrySha = f.pending({ merged, attempt: 4, conclusion: "cancelled" });
   process.env.GITHUB_EVENT_NAME = "workflow_dispatch";
   process.env.RETRY_BLOCKED = "true";
-  f.capacity(new Date(Date.now() - 30 * 60_000).toISOString());
-  expect(await f.discover()).toEqual({ mode: "deferred", reason: "macos-capacity-cooldown", candidateVersion: "18.13.4", baseSha: git(f.repo, "rev-parse", "HEAD") });
+  const now = Date.now();
+  f.capacity(new Date(now - 30 * 60_000).toISOString());
+  expect(await f.discover()).toEqual({ mode: "deferred", reason: "macos-capacity-cooldown", retryAt: now + 30 * 60_000, retrySha, candidateVersion: "18.13.4", baseSha: git(f.repo, "rev-parse", "HEAD") });
   f.capacity(new Date(Date.now() - 61 * 60_000).toISOString());
   expect(await f.discover()).toMatchObject({ mode: "resume", candidateVersion: "18.13.4" });
   expect(f.requests.some(request => request.path.startsWith("/npm/"))).toBe(false);

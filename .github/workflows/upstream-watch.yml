@@ -30,6 +30,8 @@ jobs:
       base: ${{ steps.discover.outputs.base }}
       reason: ${{ steps.discover.outputs.reason }}
       retryable: ${{ steps.discover.outputs.retryable }}
+      retry_at: ${{ steps.discover.outputs.retry_at }}
+      retry_sha: ${{ steps.discover.outputs.retry_sha }}
       ordinary_failures: ${{ steps.discover.outputs.ordinary_failures }}
       admission_attempt: ${{ steps.discover.outputs.admission_attempt }}
     steps:
@@ -195,6 +197,8 @@ jobs:
       outcome: ${{ steps.finalize.outputs.outcome }}
       reason: ${{ steps.finalize.outputs.reason || steps.publish.outputs.reason }}
       retryable: ${{ steps.finalize.outputs.retryable || steps.publish.outputs.retryable }}
+      retry_at: ${{ steps.finalize.outputs.retry_at }}
+      retry_sha: ${{ steps.finalize.outputs.retry_sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -246,6 +250,16 @@ jobs:
         with:
           name: maintenance-outcome-${{ github.run_id }}-${{ github.run_attempt }}
           path: maintenance-outcome.json
+          retention-days: 90
+      - name: Record macOS capacity retry at ${{ steps.outcome.outputs.retry_at }} for ${{ steps.outcome.outputs.retry_sha }}
+        if: steps.outcome.outputs.retry_at != '' && steps.outcome.outputs.retry_sha != ''
+        run: echo 'Recorded macOS capacity deadline in maintenance outcome.'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && steps.outcome.outputs.rerun_guard != ''
+        with:
+          name: ${{ steps.outcome.outputs.rerun_guard }}
+          path: maintenance-outcome.json
+          if-no-files-found: error
           retention-days: 90
   continue-queue:
     needs: [publish, outcome]

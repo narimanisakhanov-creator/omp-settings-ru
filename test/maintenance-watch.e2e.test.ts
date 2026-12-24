@@ -473,6 +473,30 @@ const hoursAgo = (hours: number) => new Date(Date.now() - hours * 60 * 60 * 1000
 const blockedOutcome = (reason: string, retryable: boolean) =>
   JSON.stringify({ schemaVersion: 1, baseSha: BASE, candidateVersion: "18.13.4", stage: "verify", outcome: "blocked", reason, retryable });
 
+async function capacityScenario(space: WatcherWorkspace, created: string, retryAt: unknown, options: {
+  pending?: boolean;
+  pull?: Record<string, unknown>;
+  otherRun?: Record<string, unknown>;
+  run?: Record<string, unknown>;
+  outcome?: Record<string, unknown>;
+} = {}) {
+  const run = {
+    ...completedRunOnBase(40935638546, created), conclusion: "success", event: "workflow_dispatch",
+    path: `.github/workflows/${WORKFLOW}`, head_branch: "main", repository: { full_name: REPOSITORY }, ...options.run,
+  };
+  const other = options.otherRun ?? completedRunOnBase(40935638545, new Date(Date.parse(created) - 600_000).toISOString());
+  registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
+  await writeScenario(space, {
+    api: healthyApi({
+      [RUNS_PATH]: { body: { total_count: 2, workflow_runs: [other, run] } },
+      [PULLS_PATH]: { body: options.pending === false ? [] : [options.pull ?? { ...mergedPull("0.6.0"), state: "open", merged_at: null }] },
+    }),
+    outcome: { artifact: true, content: JSON.stringify({
+      schemaVersion: 1, baseSha: BASE, candidateVersion: "18.13.3", stage: "discover", outcome: "deferred",
+      reason: "macos-capacity-cooldown", retryable: false, retryAt, ...options.outcome,
+    }) },
+  });
+}
 describe("watcher domain decisions", () => {
   it("reports no-work when the published window already equals the registry window", async () => {
     const space = await workspace("no-work", false);
@@ -625,7 +649,7 @@ describe("watcher domain decisions", () => {
     const result = await tick(space);
     expect(result.decision).toBe("dispatched");
     expect(result.payload.reason).toBe("owned-candidate-pending");
-    expect(await dispatches(space)).toHaveLength(1);
+    expect(await dispatches(space)).toEqual([["workflow", "run", WORKFLOW, "--repo", REPOSITORY, "--ref", "main"]]);
   });
 
   it("resumes a merged but unpublished candidate even when the pin already equals latest", async () => {
@@ -804,6 +828,86 @@ describe("watcher domain decisions", () => {
     expect(await dispatches(space)).toEqual([]);
   });
 
+   it("waits for the absolute macOS deadline even after the run cooldown expires", async () => {
+     const space = await workspace("capacity-wait", false);
+     await capacityScenario(space, hoursAgo(2), Date.now() + 600_000, { outcome: { stage: "publish" } });
+     const result = await tick(space);
+     expect(result.decision).toBe("cooldown");
+     expect(result.payload.reason).toBe("macos-capacity-cooldown");
+     expect(await dispatches(space)).toEqual([]);
+   });
+
+   it("dispatches once at macOS expiry despite the processed run and its slightly later POST acknowledgement", async () => {
+     const space = await workspace("capacity-expired", false);
+     const created = hoursAgo(0.5);
+     await capacityScenario(space, created, Date.now() - 60_000);
+     await writeFile(join(space.watchRoot, "state.json"), JSON.stringify({
+       schemaVersion: 1, baseSha: BASE, lastIntentAt: new Date(Date.parse(created) - 1000).toISOString(),
+       lastDispatchAt: new Date(Date.parse(created) + 1000).toISOString(),
+     }));
+     expect((await tick(space)).decision).toBe("dispatched");
+     expect((await tick(space)).payload.reason).toBe("recent-intent");
+     expect(await dispatches(space)).toEqual([["workflow", "run", "upstream-tick.yml", "--repo", REPOSITORY, "--ref", "main"]]);
+   });
+
+   for (const variant of ["exact", "wrong-retry-sha", "missing-retry-sha", "wrong-merge", "wrong-origin", "newer-main", "open"] as const) {
+     it(`binds post-merge capacity recovery to the unpublished main commit: ${variant}`, async () => {
+       const space = await workspace(`capacity-merge-${variant}`, false);
+       const prior = "d".repeat(40);
+       const pull = mergedPull("0.6.0");
+       await capacityScenario(space, hoursAgo(0.5), Date.now() - 60_000, {
+         ...(variant === "open" ? {} : { pull: {
+           ...pull, body: pull.body.replace(BASE, prior), merge_commit_sha: variant === "wrong-merge" ? prior : BASE,
+         } }),
+         run: { head_sha: prior },
+         otherRun: variant === "newer-main" ? completedRunOnBase(40935638547, hoursAgo(0.25))
+           : { ...completedRunOnBase(40935638545, hoursAgo(0.75)), head_sha: prior },
+         outcome: {
+           stage: "publish", baseSha: variant === "wrong-origin" ? BASE : prior,
+           ...(variant === "missing-retry-sha" ? {} : { retrySha: variant === "wrong-retry-sha" ? prior : BASE }),
+         },
+       });
+       const result = await tick(space);
+       expect(result.decision).toBe(variant === "exact" ? "dispatched" : "cooldown");
+       expect(await dispatches(space)).toEqual(variant === "exact" ? [["workflow", "run", "upstream-tick.yml", "--repo", REPOSITORY, "--ref", "main"]] : []);
+     });
+   }
+   it("does not consume a later dispatch as the deferred run's acknowledgement", async () => {
+     const space = await workspace("capacity-newer-dispatch", false);
+     const created = hoursAgo(0.5);
+     await capacityScenario(space, created, Date.now() - 60_000);
+     await writeFile(join(space.watchRoot, "state.json"), JSON.stringify({
+       schemaVersion: 1, baseSha: BASE, lastIntentAt: created, lastDispatchAt: hoursAgo(0.25),
+     }));
+     expect((await tick(space)).payload.reason).toBe("recent-dispatch");
+     expect(await dispatches(space)).toEqual([]);
+   });
+   for (const field of ["lastIntentAt", "lastDispatchAt"]) it(`keeps a new ${field} after the deferred run`, async () => {
+     const space = await workspace(`capacity-${field}`, false);
+     const created = hoursAgo(0.5);
+     await capacityScenario(space, created, Date.now() - 60_000);
+     await writeFile(join(space.watchRoot, "state.json"), JSON.stringify({
+       schemaVersion: 1, baseSha: BASE, [field]: new Date(Date.parse(created) + 1000).toISOString(),
+     }));
+     const result = await tick(space);
+     expect(result.payload.reason).toBe(field === "lastIntentAt" ? "recent-intent" : "recent-dispatch");
+     expect(await dispatches(space)).toEqual([]);
+   });
+
+   for (const [label, retryAt, options] of [
+     ["legacy", undefined, {}], ["string", String(Date.now() - 60_000), {}],
+     ["wrong-base", Date.now() - 60_000, { outcome: { baseSha: "c".repeat(40) } }],
+     ["failed", Date.now() - 60_000, { run: { conclusion: "failure" } }],
+     ["wrong-branch", Date.now() - 60_000, { run: { head_branch: "other" } }],
+     ["another-candidate", Date.now() - 60_000, { outcome: { candidateVersion: "18.13.4" } }],
+     ["missing-attempt", Date.now() - 60_000, { run: { run_attempt: undefined } }],
+     ["no-candidate", Date.now() - 60_000, { pending: false }],
+   ] as const) it(`preserves normal cooldown for ${label} capacity evidence`, async () => {
+     const space = await workspace(`capacity-${label}`, false);
+     await capacityScenario(space, hoursAgo(0.5), retryAt, options);
+     expect((await tick(space)).payload.reason).toBe("recent-run");
+     expect(await dispatches(space)).toEqual([]);
+   });
   it("stops dispatching while the last run on this base reports a nonretryable block", async () => {
     const space = await workspace("durable-block", false);
     registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };

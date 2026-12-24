@@ -120,6 +120,7 @@ async function fixture() {
   routes = {};
   route(`/repos/${repository}/commits/${sha}/check-runs?filter=latest&per_page=100&page=1`, {total_count: 2, check_runs: checkRuns()});
   route(`/repos/${repository}/actions/runs?head_sha=${sha}&per_page=100&page=1`, {total_count: 1, workflow_runs: [workflow()]});
+  for (const attempt of [1, 2, 4]) route(rerunEvidence(attempt), {total_count: 0, artifacts: []});
   route("/user", {login: "controller", type: "User"});
   route(`/repos/${repository}/actions/runs?head_sha=${sha}&per_page=100`, {total_count: 1, workflow_runs: [workflow()]});
   route(`/repos/${repository}/actions/runs/501/jobs?filter=latest&per_page=100&page=1`, {total_count: 2, jobs: jobs()});
@@ -379,6 +380,8 @@ for (const rejected of [false, true]) for (const conclusion of ["failure", "canc
   ]);
   route(`/repos/${repository}/actions/runs/501/attempts/1/jobs?filter=all&per_page=100&page=1`, {jobs: jobs({conclusion: "failure"})});
   route(`/repos/${repository}/actions/runs/501/attempts/2`, active);
+  route(rerunEvidence(1), {total_count: 1, artifacts: [{name: "check-rerun-not-started-501-1", workflow_run: {id: 711, head_branch: "main", head_sha: otherSha, repository_id: 10, head_repository_id: 10}}]});
+  route(`/repos/${repository}/actions/runs/711`, workflow({id: 711, head_branch: "main", head_sha: otherSha, event: "workflow_dispatch"}));
   route("/fixture/rerun/501", {});
   if (rejected) (routes["/fixture/rerun/501"] as HttpReply).status = 409;
   await saveRoutes();
@@ -422,8 +425,31 @@ for (const rejected of [false, true]) test(`HTTP ${rejected ? "rejected" : "acce
   let clock = 0;
   spyOn(Date, "now").mockImplementation(() => clock);
   spyOn(Bun, "sleep").mockImplementation(((ms: number) => {clock += ms; return Promise.resolve();}) as typeof Bun.sleep);
-  await expect(ensureCheckRun(new HostedGitHub(policy, "fixture"), sha, ["18.8.7"], "maintenance/18.8.7")).rejects.toThrow("check-rerun-not-started:501");
+  await expect(ensureCheckRun(new HostedGitHub(policy, "fixture"), sha, ["18.8.7"], "maintenance/18.8.7")).rejects.toThrow("check-rerun-not-started:501:1");
   expect(clock).toBe(60_000);
+  expect((await requests()).filter(row => row.key === "/fixture/rerun/501")).toHaveLength(1);
+}, 30000);
+
+function rerunEvidence(attempt: number) {
+  return `/repos/${repository}/actions/artifacts?name=check-rerun-not-started-501-${attempt}&per_page=100&page=1`;
+}
+
+test("HTTP an unobserved rerun blocks only its own attempt across controller restarts", async () => {
+  await fixture();
+  const path = `/repos/${repository}/actions/runs?head_sha=${sha}&per_page=100&page=1`;
+  const marker = {name: "check-rerun-not-started-501-1", workflow_run: {id: 710, head_branch: "main", head_sha: otherSha, repository_id: 10, head_repository_id: 10}};
+  route(rerunEvidence(1), {total_count: 1, artifacts: [marker]});
+  route(`/repos/${repository}/actions/runs/710`, workflow({id: 710, head_branch: "main", head_sha: otherSha, path: ".github/workflows/upstream-watch.yml", event: "schedule", conclusion: "failure"}));
+  const blocked = workflow({run_attempt: 3, conclusion: "action_required"});
+  sequence(path, [workflow({conclusion: "failure"}), workflow({run_attempt: 2, conclusion: "failure"}), blocked].map(run => ({total_count: 1, workflow_runs: [run]})));
+  route(`/repos/${repository}/actions/runs/501/attempts/2/jobs?filter=all&per_page=100&page=1`, {jobs: jobs({run_attempt: 2, conclusion: "failure"})});
+  route(`/repos/${repository}/actions/runs/501/attempts/3`, blocked);
+  route("/fixture/rerun/501", {});
+  await saveRoutes();
+  const recover = () => ensureCheckRun(new HostedGitHub(policy, "fixture"), sha, ["18.8.7"], "maintenance/18.8.7");
+  await expect(recover()).rejects.toThrow("check-rerun-unconfirmed:501:1");
+  expect((await requests()).some(row => row.key === "/fixture/rerun/501")).toBe(false);
+  await expect(recover()).rejects.toThrow("check-run-blocked:action_required:501");
   expect((await requests()).filter(row => row.key === "/fixture/rerun/501")).toHaveLength(1);
 }, 30000);
 
@@ -448,7 +474,7 @@ test("HTTP four macOS cancellations defer until one hour after the last job, the
     const job = capacityJob(attempt);
     const rows = [jobs()[0], job];
     if (attempt === 4) {
-      rows.push({...job, id: 905, name: "check (macos-15, 19.8.9)", completed_at: "2026-12-22T21:01:00Z"});
+      rows.push({...job, id: 905, name: "check (macos-15, 19.8.9)", labels: ["macos-26"], completed_at: "2026-12-22T21:01:00Z"});
       route(`/${annotations(905)}`, [capacityFailure, capacityNotice]);
     }
     if (attempt < 4) route(`/${capacityRoot}/actions/runs/501/attempts/${attempt}`, {...current, run_attempt: attempt});
@@ -461,7 +487,10 @@ test("HTTP four macOS cancellations defer until one hour after the last job, the
   let clock = Date.parse("2026-12-22T22:00:59.999Z");
   spyOn(Date, "now").mockImplementation(() => clock);
   const recover = () => ensureCheckRun(new HostedGitHub(policy, "fixture"), sha, ["19.8.10"], "maintenance/18.8.7");
-  await expect(recover()).rejects.toBeInstanceOf(MacosCapacityCooldown);
+  const cooldown = await recover().catch(error => error);
+  expect(cooldown).toBeInstanceOf(MacosCapacityCooldown);
+  expect(cooldown.retryAt).toBe(Date.parse("2026-12-22T22:01:00Z"));
+  expect(cooldown.retrySha).toBe(sha);
   expect((await requests()).some(row => row.key.startsWith("/fixture/rerun/"))).toBe(false);
   clock++;
   await expect(recover()).rejects.toThrow("check-run-blocked:action_required:501");
@@ -514,11 +543,12 @@ test("incomplete, mixed or foreign evidence spends the ordinary budget instead o
   const {responses, run, decide} = capacityHistory(3);
   responses.delete(attemptJobs(1));
   responses.delete(attemptJobs(2));
-  expect(await decide()).toBe("deferred");
+  expect(await decide()).toEqual({retryAt: Date.parse("2026-12-22T22:00:00Z"), retrySha: sha});
   run.conclusion = "timed_out";
   expect(await decide()).toBe("exhausted");
   run.conclusion = "cancelled";
   for (const patch of [{id: 0}, {run_id: 502}, {run_attempt: 2}, {head_sha: otherSha}, {status: "queued"}, {conclusion: "failure"},
+    {labels: ["macos-14"]}, {labels: ["macos-15", "macos-26"]}, {labels: ["macos-26"], name: "check (macos-26, 19.8.10)"},
     {labels: ["ubuntu-latest"]}, {name: "check (ubuntu-latest, 19.8.10)"}, {runner_id: 42}, {runner_name: "assigned"},
     {steps: [{}]}, {steps: undefined}, {completed_at: "not a date"}]) {
     responses.set(attemptJobs(3), {total_count: 1, jobs: [{...capacityJob(3), ...patch}]});

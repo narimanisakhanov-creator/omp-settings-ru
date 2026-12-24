@@ -11,6 +11,10 @@ export interface MaintenanceOutcome {
   readonly outcome: OutcomeResult;
   readonly reason: string;
   readonly retryable: boolean;
+  /** Unix milliseconds for a confirmed macOS capacity deferral. */
+  readonly retryAt?: number;
+  /** Exact check run head, not necessarily the controller's original base. */
+  readonly retrySha?: string;
   /** A manual dispatch starts a new preparation budget, never a new CI budget. */
   readonly retryBlocked?: true;
   /** Ordinary failures already spent when this translation attempt was admitted. */
@@ -42,7 +46,10 @@ export function outcomeArtifactName(runId: string, attempt: string): string {
 export function parseOutcome(value: unknown): MaintenanceOutcome {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("maintenance-outcome-invalid");
   const raw = value as Record<string, unknown>;
-  if (Object.keys(raw).some(key => !["schemaVersion", "baseSha", "candidateVersion", "stage", "outcome", "reason", "retryable", "retryBlocked", "ordinaryFailures"].includes(key)) || raw.schemaVersion !== 1 || typeof raw.baseSha !== "string" || !SHA.test(raw.baseSha) || typeof raw.candidateVersion !== "string" || !VERSION.test(raw.candidateVersion) || !STAGES.includes(raw.stage as OutcomeStage) || !RESULTS.includes(raw.outcome as OutcomeResult) || typeof raw.reason !== "string" || sanitizeOutcomeReason(raw.reason) !== raw.reason || typeof raw.retryable !== "boolean" || (raw.retryBlocked !== undefined && raw.retryBlocked !== true) || (raw.retryable && (raw.outcome !== "blocked" || !classifyOutcomeReason(raw.reason, raw.stage as OutcomeStage)))) throw new Error("maintenance-outcome-invalid");
+  if (Object.keys(raw).some(key => !["schemaVersion", "baseSha", "candidateVersion", "stage", "outcome", "reason", "retryable", "retryAt", "retrySha", "retryBlocked", "ordinaryFailures"].includes(key)) || raw.schemaVersion !== 1 || typeof raw.baseSha !== "string" || !SHA.test(raw.baseSha) || typeof raw.candidateVersion !== "string" || !VERSION.test(raw.candidateVersion) || !STAGES.includes(raw.stage as OutcomeStage) || !RESULTS.includes(raw.outcome as OutcomeResult) || typeof raw.reason !== "string" || sanitizeOutcomeReason(raw.reason) !== raw.reason || typeof raw.retryable !== "boolean" || (raw.retryBlocked !== undefined && raw.retryBlocked !== true) || (raw.retryable && (raw.outcome !== "blocked" || !classifyOutcomeReason(raw.reason, raw.stage as OutcomeStage)))) throw new Error("maintenance-outcome-invalid");
+  if ("retryAt" in raw && (raw.outcome !== "deferred" || raw.reason !== MACOS_CAPACITY_COOLDOWN
+    || typeof raw.retryAt !== "number" || !Number.isSafeInteger(raw.retryAt) || raw.retryAt <= 0)) throw new Error("maintenance-outcome-invalid");
+  if ("retrySha" in raw && (raw.retryAt === undefined || typeof raw.retrySha !== "string" || !SHA.test(raw.retrySha))) throw new Error("maintenance-outcome-invalid");
   if (raw.outcome === "deferred") {
     const allowed = raw.reason === MACOS_CAPACITY_COOLDOWN
       ? raw.stage === "discover" || raw.stage === "publish"
@@ -72,7 +79,7 @@ export function preparationDebt(history: readonly MaintenanceOutcome[], baseSha:
 export function canStartPreparation(history: readonly MaintenanceOutcome[], baseSha: string, candidateVersion: string, retryBlocked: boolean): boolean {
   return preparationDebt(history, baseSha, candidateVersion, retryBlocked) !== null;
 }
-export interface JobOutcome { readonly result: string; readonly reason?: string; readonly retryable?: string; readonly outcome?: string }
+export interface JobOutcome { readonly result: string; readonly reason?: string; readonly retryable?: string; readonly outcome?: string; readonly retry_at?: string; readonly retry_sha?: string }
 export interface OutcomeJobs {
   readonly baseSha: string; readonly candidateVersion: string; readonly mode: string; readonly retryBlocked?: boolean; readonly ordinaryFailures?: 0 | 1;
   readonly discover: JobOutcome; readonly prepare?: JobOutcome; readonly translate?: JobOutcome; readonly verify?: JobOutcome; readonly publish?: JobOutcome;
@@ -93,8 +100,13 @@ export function outcomeFromJobs(input: OutcomeJobs): MaintenanceOutcome | null {
   const waitingAtPublish = (input.mode === "prepare" || input.mode === "resume") && input.publish?.result === "success"
     && input.publish.outcome === "deferred" && input.publish.reason === MACOS_CAPACITY_COOLDOWN;
   if (waitingAtDiscovery || waitingAtPublish) {
+    const stage = waitingAtDiscovery ? "discover" : "publish";
+    const deadline = input[stage]?.retry_at;
+    const retrySha = input[stage]?.retry_sha;
+    if (deadline !== undefined && deadline !== "" && (typeof deadline !== "string" || !/^[1-9]\d{0,15}$/.test(deadline))) throw new Error("maintenance-outcome-invalid");
     return parseOutcome({ schemaVersion: 1, baseSha: input.baseSha, candidateVersion: input.candidateVersion,
-      stage: waitingAtDiscovery ? "discover" : "publish", outcome: "deferred", reason: MACOS_CAPACITY_COOLDOWN, retryable: false });
+      stage, outcome: "deferred", reason: MACOS_CAPACITY_COOLDOWN, retryable: false, ...(deadline ? { retryAt: Number(deadline) } : {}),
+      ...(retrySha === undefined || retrySha === "" ? {} : { retrySha }) });
   }
   if (input.mode === "blocked") return finish("discover", "blocked", input.discover.reason ?? "discovery-blocked");
   if (input.mode === "no-work") return finish("discover", "no-work", "no-work");
@@ -104,6 +116,11 @@ export function outcomeFromJobs(input: OutcomeJobs): MaintenanceOutcome | null {
 }
 export async function writeOutcome(path: string, outcome: MaintenanceOutcome): Promise<void> {
   await writeFile(path, JSON.stringify(parseOutcome(outcome)) + "\n", { encoding: "utf8" });
+}
+
+export function rerunGuardName(runId: number, attempt: number): string {
+  if (!Number.isSafeInteger(runId) || runId < 1 || !Number.isSafeInteger(attempt) || attempt < 1) throw new Error("maintenance-outcome-identity-invalid");
+  return `check-rerun-not-started-${runId}-${attempt}`;
 }
 
 if (import.meta.main) {
@@ -137,6 +154,13 @@ if (import.meta.main) {
   }
   diagnostic("outcome", { version: outcome?.candidateVersion, baseSha: outcome?.baseSha, stage: outcome?.stage, result: outcome?.outcome ?? "no-candidate", retryable: outcome?.retryable, retryBlocked: outcome?.retryBlocked });
   if (outcome) await writeOutcome("maintenance-outcome.json", outcome);
-  if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `upload=${outcome !== null}\n`);
+  if (process.env.GITHUB_OUTPUT) {
+    const deadline = outcome?.retryAt === undefined ? "" : `retry_at=${outcome.retryAt}\n`;
+    const head = outcome?.retrySha === undefined ? "" : `retry_sha=${outcome.retrySha}\n`;
+    const timeout = outcome?.stage === "publish" && outcome.outcome === "blocked"
+      ? /^check-rerun-not-started:([1-9]\d*):([1-9]\d*)$/.exec(outcome.reason) : null;
+    const guard = timeout ? `rerun_guard=${rerunGuardName(Number(timeout[1]), Number(timeout[2]))}\n` : "";
+    await appendFile(process.env.GITHUB_OUTPUT, `upload=${outcome !== null}\n${deadline}${head}${guard}`);
+  }
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, outcome ? `\n${JSON.stringify(outcome)}\n` : "\nNo candidate selected; outcome artifact intentionally omitted.\n");
 }

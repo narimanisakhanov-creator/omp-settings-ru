@@ -30,19 +30,19 @@ jobs:
           manifest=$(gh api "$root/contents/package.json?ref=$base" -H 'Accept: application/vnd.github.raw+json')
           pin=$(jq -er '.devDependencies["@oh-my-pi/pi-coding-agent"]' <<< "$manifest")
           registry='https://registry.npmjs.org/@oh-my-pi%2fpi-coding-agent'
-          if [[ $TICK == '17 * * * *' || $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
-            tag=$(gh api "$root/releases/latest" --jq .tag_name)
-            expected=$(jq -er '.version' <<< "$manifest")
-            if [[ $tag == "v$expected" ]]; then
+          tag=$(gh api "$root/releases/latest" --jq .tag_name)
+          expected=$(jq -er '.version' <<< "$manifest")
+          if [[ $tag == "v$expected" ]]; then
+            if [[ $TICK == '17 * * * *' || $GITHUB_EVENT_NAME == workflow_dispatch ]]; then
               active=$(gh api "$root/contents/test/fixtures/host-snapshots/supported-hosts.json?ref=$base" -H 'Accept: application/vnd.github.raw+json' | jq -er '.versions[].version' | sort -V)
               window=$(curl -fsS --max-time 20 --retry 2 -H 'Accept: application/vnd.npm.install-v1+json' "$registry" | jq -er '.versions | keys[] | select(test("^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"))' | sort -V | tail -3)
               if [[ $active == "$window" && $pin == "${window##*$'\n'}" ]]; then echo 'Window current'; exit 0; fi
+            else
+              latest=$(curl -fsS --max-time 20 --retry 2 "$registry/latest" | jq -er '.version')
+              [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+              echo "npm=$latest main=$pin"
+              if [[ $latest == "$pin" ]]; then exit 0; fi
             fi
-          else
-            latest=$(curl -fsS --max-time 20 --retry 2 "$registry/latest" | jq -er '.version')
-            [[ $latest =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-            echo "npm=$latest main=$pin"
-            if [[ $latest == "$pin" ]]; then exit 0; fi
           fi
           runs=$(gh api "$root/actions/workflows/upstream-watch.yml/runs?branch=main&per_page=100")
           if jq -e 'any(.workflow_runs[]; .status != "completed")' <<< "$runs" >/dev/null; then echo 'Controller active'; exit 0; fi
@@ -53,4 +53,29 @@ jobs:
               (if ([$same[] | select(.conclusion == "failure")] | length) >= 3 then 86400 else 3600 end)
               - (now - ($same[0].updated_at | fromdateiso8601) | floor) end' <<< "$runs")
           if (( delay > 0 )); then echo 'Controller cooldown'; exit 0; fi
+          # A successful controller may have deferred a pending candidate. Use its
+          # absolute deadline, never the start of the most recent discovery tick.
+          # A controller that just merged its PR started on the previous base.
+          previous=$(jq -r --arg base "$base" '
+            ((first(.workflow_runs[] | select(.head_sha == $base))) // .workflow_runs[0]) |
+            select(.conclusion == "success") | "\(.id)/attempts/\(.run_attempt)"' <<< "$runs")
+          if [[ $previous =~ ^[1-9][0-9]*/attempts/[1-9][0-9]*$ ]]; then
+            retry_at=$(gh api "$root/actions/runs/$previous/jobs?per_page=100" | jq -er --arg base "$base" '
+              if .total_count != (.jobs | length) then error("incomplete jobs") else
+              [.jobs[] | select(.name == "outcome" and .conclusion == "success") | .head_sha as $origin
+               | .steps[] | select(.conclusion == "success")
+               | .name | capture("^Record macOS capacity retry at (?<ms>[0-9]{13}) for (?<sha>[a-f0-9]{40})$")
+               | select($origin == $base or .sha == $base) | .ms | tonumber]
+              | if length > 1 then error("ambiguous deadline") else .[0] // 0 end end')
+            if (( retry_at > $(date +%s%3N) )); then echo 'Waiting for macOS capacity retry'; exit 0; fi
+          fi
+          # Keep the shared tick lock until the accepted run is visible to the next tick.
+          newest=$(jq -er '[.workflow_runs[].id] | max // 0' <<< "$runs")
           gh workflow run upstream-watch.yml --repo "$GITHUB_REPOSITORY" --ref main
+          for delay in 1 2 4 8 15 30; do
+            sleep "$delay"
+            observed=$(gh api "$root/actions/workflows/upstream-watch.yml/runs?branch=main&per_page=10")
+            if jq -e --argjson before "$newest" 'any(.workflow_runs[]; .id > $before and .event == "workflow_dispatch")' <<< "$observed" >/dev/null; then exit 0; fi
+          done
+          echo 'Controller dispatch not observed; refusing a second request' >&2
+          exit 1

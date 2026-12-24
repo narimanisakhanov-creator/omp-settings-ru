@@ -711,6 +711,7 @@ function recoveryTestGithub(runs: readonly Record<string, unknown>[], options: {
   Object.defineProperty(github, "policy", { value: policy });
   github.list = async (path: string) => path.includes("/jobs") ? [{ id: 9001, run_id: 501, run_attempt: 1, name: "check (ubuntu-latest, 18.9.0)", conclusion: "failure", steps: [{ name: "Run tests", conclusion: "failure" }] }] : [runs[Math.min(runIndex++, runs.length - 1)]!];
   github.api = async (path: string) => {
+    if (path.includes("/actions/artifacts?name=check-rerun-not-started-501-1&")) return { total_count: 0, artifacts: [] };
     const match = path.match(/actions\/runs\/(\d+)\/attempts\/(\d+)/);
     return match ? attempts[Number(match[2])] : undefined;
   };
@@ -763,7 +764,7 @@ test("check recovery refuses a rerun when no new attempt starts", async () => {
     const github = recoveryTestGithub([run], { attempts: {} });
     let posts = 0;
     github.command = async () => { posts++; throw new Error("This workflow is already running"); };
-    await expect(ensureCheckRun(github, "d".repeat(40), ["18.9.0"], "main")).rejects.toThrow("check-rerun-not-started:501");
+    await expect(ensureCheckRun(github, "d".repeat(40), ["18.9.0"], "main")).rejects.toThrow("check-rerun-not-started:501:1");
     expect(clock).toBe(60_000);
     expect(posts).toBe(1);
   } finally {
