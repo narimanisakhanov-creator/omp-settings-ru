@@ -7,7 +7,7 @@ OMP 19.8.14 → 19.8.15.
 Для пользователей Oh My Pi 19.8.15. Проверено по каталогу для Windows, Linux и macOS:
 
 - Новые настройки на русском: 1 — Действия в Tern для /btw и побочных вопросов (`btw.ternActions`).
-- Обновлены переводы изменившихся настроек: 3 — Маршрутизация вопросов по изображениям (`images.questionRouting`), Тайм-аут вопросов к изображениям (`images.questionTimeoutMs`), Политика возврата после отката (`retry.fallbackRevertPolicy`).
+- Обновлены переводы изменившихся настроек: 4 — Провайдеры с возобновлённой работой (`auth.unpausedProviders`), Маршрутизация вопросов по изображениям (`images.questionRouting`), Тайм-аут вопросов к изображениям (`images.questionTimeoutMs`), Политика возврата после отката (`retry.fallbackRevertPolicy`).
 - Покрытие: 19.8.13 548/548, 19.8.14 548/548, 19.8.15 549/549. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.75.0/upgrade-report.md).
 
 **Установить из Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
@@ -18,7 +18,7 @@ OMP 19.8.14 → 19.8.15.
 
 ### EN · Search settings in Russian
 
-For Oh My Pi 19.8.15 users. New settings translated: 1. Translations updated: 3.
+For Oh My Pi 19.8.15 users. New settings translated: 1. Translations updated: 4.
 
 Checked against the Windows, Linux and macOS catalogs. Coverage: 19.8.13 548/548, 19.8.14 548/548, 19.8.15 549/549. [Full report](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.75.0/upgrade-report.md).
 

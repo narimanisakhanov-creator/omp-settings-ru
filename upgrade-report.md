@@ -8,14 +8,14 @@
 | --- | --- | --- | --- |
 | Действия в Tern для /btw и побочных вопросов | `btw.ternActions` | `8ffd852519c0651e9cf6370ae9f32c637c64df971b4a9e0d989372023fb95549` | win32, linux, darwin |
 
-## Обновлены переводы изменившихся настроек (3)
+## Обновлены переводы изменившихся настроек (4)
 
 | настройка | путь | новый sourceHash | платформы |
 | --- | --- | --- | --- |
+| Провайдеры с возобновлённой работой | `auth.unpausedProviders` | `1583808bcbeedd9bbf5ba6f8f9b941f3f9b3d89d8d8d0e105140f22c9715ff75` | win32, linux, darwin |
 | Маршрутизация вопросов по изображениям | `images.questionRouting` | `347ef0060dfba932a52e6257c53f473fac23e3d9c3c69616c2a965b03a1ed944` | win32, linux, darwin |
 | Тайм-аут вопросов к изображениям | `images.questionTimeoutMs` | `958048a1d0327bcedc095babfa81c78cff77d310deb14ba421f3ad48c7afd0ad` | win32, linux, darwin |
 | Политика возврата после отката | `retry.fallbackRevertPolicy` | `aba1b5dafb922dbc800147c0012801426c279b564e9272cd19d2ccc2cab1e3ae` | win32, linux, darwin |
-
 ## Покрытие каталога
 
 | OMP | платформа | настройки |
