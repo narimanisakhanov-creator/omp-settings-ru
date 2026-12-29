@@ -308,13 +308,18 @@
       "options": null
     },
     "auth.unpausedProviders": {
-      "sourceHash": "9ab481895829629390e2fccd4b6618ac274578bc8befd18751e672102092219a",
+      "sourceHash": "1583808bcbeedd9bbf5ba6f8f9b941f3f9b3d89d8d8d0e105140f22c9715ff75",
       "tab": "providers",
       "group": "Services",
       "label": "Unpaused Providers",
       "description": "Turn providers we paused back on: login, token refresh and stored credentials work again. Each pause names the account risk you accept. Project settings cannot set this",
       "warning": null,
       "options": [
+        {
+          "value": "inception",
+          "label": "Inception",
+          "description": "Inception shut down the Mercury API after 2026-12-28."
+        },
         {
           "value": "yolo-auto",
           "label": "Yolo-Auto",
