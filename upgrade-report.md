@@ -1,31 +1,32 @@
-# OMP 19.8.14 → 19.8.15
+# OMP 19.8.15 → 19.8.16
 
-Релиз 0.75.0. Сводка основана на каталогах базы и кандидата и снимках трёх платформ новой версии. Исторические переводы сохранены, но не перечислены.
+Релиз 0.76.0. Сводка основана на каталогах базы и кандидата и снимках трёх платформ новой версии. Исторические переводы сохранены, но не перечислены.
 
 ## Новые настройки на русском (1)
 
 | настройка | путь | sourceHash | платформы |
 | --- | --- | --- | --- |
-| Действия в Tern для /btw и побочных вопросов | `btw.ternActions` | `8ffd852519c0651e9cf6370ae9f32c637c64df971b4a9e0d989372023fb95549` | win32, linux, darwin |
+| Напоминание о восстановлении после Snapcompact | `compaction.snapcompactReminder` | `ef0e1a8a1e3cc9325dd3a2e42f2bd0986393faccd022771ba2fa83c6907e9ee0` | win32, linux, darwin |
 
 ## Обновлены переводы изменившихся настроек (4)
 
 | настройка | путь | новый sourceHash | платформы |
 | --- | --- | --- | --- |
-| Провайдеры с возобновлённой работой | `auth.unpausedProviders` | `1583808bcbeedd9bbf5ba6f8f9b941f3f9b3d89d8d8d0e105140f22c9715ff75` | win32, linux, darwin |
-| Маршрутизация вопросов по изображениям | `images.questionRouting` | `347ef0060dfba932a52e6257c53f473fac23e3d9c3c69616c2a965b03a1ed944` | win32, linux, darwin |
-| Тайм-аут вопросов к изображениям | `images.questionTimeoutMs` | `958048a1d0327bcedc095babfa81c78cff77d310deb14ba421f3ad48c7afd0ad` | win32, linux, darwin |
-| Политика возврата после отката | `retry.fallbackRevertPolicy` | `aba1b5dafb922dbc800147c0012801426c279b564e9272cd19d2ccc2cab1e3ae` | win32, linux, darwin |
+| Ограничивать усилия субагентов уровнем родительской сессии | `task.capEffortAtParent` | `f1578be5a1de128fada5647eb8aef7e20f3eddbf36bc204ae0f6404bc81219b9` | win32, linux, darwin |
+| Максимальное усилие на запуск | `task.maxEffort` | `e8c0259d481f4f71e169f37908c06e768465b43d29a6b58bdec0c2373f72c017` | win32, linux, darwin |
+| Статус программы \(OSC 7501\) | `terminal.programStatus` | `8baf009a9de79a5c173f481bee43df4e4af9406dfc084afa85477fbe61690a7b` | win32, linux, darwin |
+| Состояние работы в заголовке терминала | `tui.titleState` | `6cce2c8c3028f611162c89862d2222b83158fa922e47c68ce69c60a9f4c76d08` | win32, linux, darwin |
+
 ## Покрытие каталога
 
 | OMP | платформа | настройки |
 | --- | --- | --- |
-| 19.8.13 | win32 | 548/548 |
-| 19.8.13 | linux | 548/548 |
-| 19.8.13 | darwin | 548/548 |
 | 19.8.14 | win32 | 548/548 |
 | 19.8.14 | linux | 548/548 |
 | 19.8.14 | darwin | 548/548 |
 | 19.8.15 | win32 | 549/549 |
 | 19.8.15 | linux | 549/549 |
 | 19.8.15 | darwin | 549/549 |
+| 19.8.16 | win32 | 550/550 |
+| 19.8.16 | linux | 550/550 |
+| 19.8.16 | darwin | 550/550 |

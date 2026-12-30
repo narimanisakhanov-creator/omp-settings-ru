@@ -1,3 +1,35 @@
+## 0.76.0
+
+OMP 19.8.15 → 19.8.16.
+
+### RU · Поиск настроек на русском
+
+Для пользователей Oh My Pi 19.8.16. Проверено по каталогу для Windows, Linux и macOS:
+
+- Новые настройки на русском: 1 — Напоминание о восстановлении после Snapcompact (`compaction.snapcompactReminder`).
+- Обновлены переводы изменившихся настроек: 4 — Ограничивать усилия субагентов уровнем родительской сессии (`task.capEffortAtParent`), Максимальное усилие на запуск (`task.maxEffort`), Статус программы \(OSC 7501\) (`terminal.programStatus`), Состояние работы в заголовке терминала (`tui.titleState`).
+- Покрытие: 19.8.14 548/548, 19.8.15 549/549, 19.8.16 550/550. [Полный список](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.76.0/upgrade-report.md).
+
+**Установить из Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Обновить вместо установки:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+В новой сессии открой `/settings`: названия и описания настроек будут на русском. Вкладки и группы останутся на английском.
+
+### EN · Search settings in Russian
+
+For Oh My Pi 19.8.16 users. New settings translated: 1. Translations updated: 4.
+
+Checked against the Windows, Linux and macOS catalogs. Coverage: 19.8.14 548/548, 19.8.15 549/549, 19.8.16 550/550. [Full report](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/v0.76.0/upgrade-report.md).
+
+**Install from Marketplace:** `omp plugin marketplace add https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest/download/marketplace.json` → `omp plugin install omp-settings-ru@omp-settings-ru`
+
+**Update instead of reinstalling:** `omp plugin marketplace update omp-settings-ru` → `omp plugin upgrade omp-settings-ru@omp-settings-ru`
+
+Open `/settings` in a new session: setting names and descriptions appear in Russian. Tabs and groups stay in English.
+
+**Файлы / Files:** `marketplace.json`, `omp-settings-ru-0.76.0.tgz`, `SHA256SUMS`.
+
 ## 0.75.0
 
 OMP 19.8.14 → 19.8.15.
