@@ -88,21 +88,16 @@
     return -1;
   }
 
-  function setupDemo(catalog) {
+  function setupDemo() {
     const note = byId("catalog-note");
-    if (!catalog?.items.length) {
-      note.querySelector("span").textContent = russian
-        ? "Не удалось загрузить примеры. Попробуй обновить страницу."
-        : "Examples are unavailable. Try reloading the page.";
-      return;
-    }
-    const { items, version, versions } = catalog;
+    note.querySelector("span").textContent = russian ? "Загружаем каталог." : "Loading the catalog.";
     const query = byId("query");
     const results = byId("results");
     const panes = document.querySelectorAll(".pair > div");
     const other = russian ? "en" : "ru";
-    const choices = items.map((item, i) => new Option(`${item[page].label} / ${item[other].label} (${item.path})`, i));
-    let active = items.findIndex(item => item.path === "theme.dark");
+    let items = [];
+    let choices;
+    let active;
 
     function showSetting() {
       active = Number(results.value);
@@ -120,7 +115,7 @@
       for (const pane of panes) pane.hidden = mode !== "both" && pane.lang !== mode;
     }
 
-    function search() {
+    function search(preferredPath) {
       const term = fold(query.value.trim());
       let matches = choices;
       if (term) {
@@ -137,14 +132,16 @@
       byId("empty").hidden = !results.disabled;
       byId("translation").hidden = results.disabled;
       if (results.disabled) return;
-      if (!term && active >= 0) results.value = String(active);
+      if (preferredPath) results.value = String(items.findIndex(item => item.path === preferredPath));
+      else if (!term && active >= 0) results.value = String(active);
       else results.selectedIndex = 0;
+      if (results.selectedIndex < 0) results.selectedIndex = 0;
       showSetting();
     }
 
     byId("finder").addEventListener("input", startDemo, { once: true });
     byId("finder").addEventListener("change", startDemo, { once: true });
-    query.addEventListener("input", search);
+    query.addEventListener("input", () => search());
     results.addEventListener("change", showSetting);
     for (const radio of document.querySelectorAll('input[name="view"]')) radio.addEventListener("change", showLanguage);
     byId("clear").addEventListener("click", () => {
@@ -152,13 +149,51 @@
       search();
       query.focus();
     });
-    byId("version").textContent = version;
-    byId("versions").textContent = `OMP ${versions.join(", ")}`;
-    byId("versions").hidden = false;
-    showLanguage();
-    search();
-    note.hidden = true;
-    byId("finder").hidden = false;
+
+    function display(catalog, fallback) {
+      const preferredPath = items[active]?.path;
+      items = catalog.items;
+      choices = items.map((item, i) => new Option(`${item[page].label} / ${item[other].label} (${item.path})`, i));
+      active = items.findIndex(item => item.path === "theme.dark");
+      byId("version").textContent = catalog.version;
+      byId("fallback").hidden = !fallback;
+      showLanguage();
+      search(preferredPath);
+      note.hidden = true;
+      byId("finder").hidden = false;
+    }
+
+    let fallbackStarted = false;
+    function loadFallback() {
+      if (fallbackStarted) return;
+      fallbackStarted = true;
+      function useLocal() {
+        if (items.length) return;
+        if (window.OMP_CATALOG?.items.length) {
+          display(window.OMP_CATALOG, true);
+          return;
+        }
+        note.querySelector("span").textContent = russian
+          ? "Не удалось загрузить примеры. Попробуй обновить страницу."
+          : "Examples are unavailable. Try reloading the page.";
+      }
+      if (window.OMP_CATALOG) return useLocal();
+      const script = document.createElement("script");
+      script.src = "catalog.js";
+      script.onload = script.onerror = useLocal;
+      document.head.append(script);
+    }
+
+    // Start the fallback clock even if the release script itself is still loading.
+    const timer = setTimeout(loadFallback, 500);
+    async function loadRelease() {
+      const catalog = await window.JimmyReleases?.catalog?.();
+      clearTimeout(timer);
+      if (catalog?.items.length) display(catalog, false);
+      else loadFallback();
+    }
+    if (window.JimmyReleases) loadRelease();
+    else window.addEventListener("jimmy-releases", loadRelease, { once: true });
   }
 
   function revealMigration() {
@@ -174,5 +209,5 @@
   setupScreenshots();
   revealMigration();
   window.addEventListener("hashchange", revealMigration);
-  setupDemo(window.OMP_CATALOG);
+  setupDemo();
 })();

@@ -29,6 +29,7 @@
   <meta name="twitter:image:alt" content="OMP settings in Russian. The omp-settings-ru plugin.">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="/releases.css?v=1">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -47,7 +48,7 @@
     "license": "https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/LICENSE"
   }
   </script>
-  <script src="catalog.js" defer></script>
+  <script async src="/releases.js?v=1"></script>
   <script defer src="/metrics.js"></script>
   <script src="site.js" defer></script>
 </head>
@@ -103,6 +104,7 @@
       <p>This demo runs in your browser without starting OMP or accessing your profile. Search labels, descriptions and setting paths.</p>
       <p id="catalog-note" role="status"><span>Search requires JavaScript and the settings catalog.</span> You can still <a href="#screens">compare screenshots</a> or <a href="#video">watch the video</a>.</p>
       <div class="finder" id="finder" hidden>
+        <p id="fallback" role="status" hidden>Searching the fallback catalog from the main branch. The version used for examples does not indicate release compatibility.</p>
         <div class="fields">
           <div>
             <label for="query">Search in either language or by path</label>
@@ -136,8 +138,8 @@
     <section class="band split" id="compatibility" aria-labelledby="compatibility-title" tabindex="-1">
       <div>
         <h2 id="compatibility-title">Compatibility</h2>
-        <p>Checked in source for Windows, Linux and macOS:</p>
-        <p id="versions" hidden></p>
+        <p>Checked in source for Windows, Linux and macOS.</p>
+        <div data-release="omp-settings-ru" hidden></div>
       </div>
       <div>
         <p>Check your OMP version in the terminal:</p>

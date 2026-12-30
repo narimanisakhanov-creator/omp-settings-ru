@@ -189,7 +189,7 @@ select:disabled { border-color: var(--line); cursor: default }
 .command [role=status]:empty { position: absolute }
 video { display: block; width: 100%; height: auto; background: #0c0c0c; border-radius: 12px; border: 1px solid var(--line); margin-block: 1.5rem 1rem }
 .media-link { display: inline-block; margin-top: .7rem }
-#versions { color: var(--cyan); font-family: var(--mono); font-size: clamp(.92rem, 1.45vw, 1.15rem) }
+#fallback { color: var(--cyan); margin-bottom: 1rem }
 .columns { margin-top: 1.75rem }
 .warning { padding-left: 1rem; border-left: 2px solid var(--pink); margin-bottom: .85rem }
 .warning strong { color: #ffb6d9 }

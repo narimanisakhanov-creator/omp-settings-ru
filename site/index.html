@@ -29,6 +29,7 @@
   <meta name="twitter:image:alt" content="Настройки OMP на русском. Плагин omp-settings-ru.">
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="/releases.css?v=1">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -47,7 +48,7 @@
     "license": "https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/LICENSE"
   }
   </script>
-  <script src="catalog.js" defer></script>
+  <script async src="/releases.js?v=1"></script>
   <script defer src="/metrics.js"></script>
   <script src="site.js" defer></script>
 </head>
@@ -103,6 +104,7 @@
       <p>Демо работает в браузере без запуска OMP и доступа к твоему профилю. Поиск учитывает названия, описания и путь настройки.</p>
       <p id="catalog-note" role="status"><span>Для поиска нужен JavaScript и загруженный каталог.</span> Можно <a href="#screens">сравнить снимки</a> или <a href="#video">посмотреть видео</a>.</p>
       <div class="finder" id="finder" hidden>
+        <p id="fallback" role="status" hidden>Поиск по резервному каталогу из ветки main. Версия примеров не подтверждает совместимость с выпуском.</p>
         <div class="fields">
           <div>
             <label for="query">Поиск на двух языках или по пути</label>
@@ -136,8 +138,8 @@
     <section class="band split" id="compatibility" aria-labelledby="compatibility-title" tabindex="-1">
       <div>
         <h2 id="compatibility-title">Совместимость</h2>
-        <p>Проверено в исходниках для Windows, Linux и macOS:</p>
-        <p id="versions" hidden></p>
+        <p>Проверено в исходниках для Windows, Linux и macOS.</p>
+        <div data-release="omp-settings-ru" hidden></div>
       </div>
       <div>
         <p>Проверь свою версию в терминале:</p>
