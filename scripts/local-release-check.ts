@@ -8,7 +8,7 @@ import { fixedHostAssetName, selectFixedHostAsset, verifyFixedHostBytes } from "
 import { extractPackageArchive, runInstalledSmoke, verifyArtifactBinding } from "./installed-smoke";
 import { buildLocalReleaseAssets, type LocalReleaseAssets } from "./local-release-assets";
 import { runTrusted } from "./maintenance/actions-candidate";
-import { runVerificationCheck } from "./maintenance/actions-verify";
+import { isLocalCheckFailure, runVerificationCheck } from "./maintenance/actions-verify";
 import { asRecord, parseStrictJSON } from "./maintenance/json";
 import { SUPPORTED_HOSTS, SUPPORT_WINDOW_SIZE, validateSupportedHostsManifest } from "./maintenance/paths";
 import { GIT_NULL_CONFIG, secretFreeEnvironment, validatePolicy } from "./maintenance/policy";
@@ -224,7 +224,9 @@ async function verify(checkout: string, staging: string, scratch: string, commit
   const pinned = await prepareHost(scratch, release.hostVersion);
   if (!alreadyVerified) {
     await verifyHost(scratch, release.hostVersion, pinned);
-    await runVerificationCheck(checkout, deadlines.verification, { ...env, OMP_UPDATER_EXECUTABLE: pinned.executable, OMP_UPDATER_HOST_VERSION: release.hostVersion });
+    await runVerificationCheck(checkout, deadlines.verification, {
+      ...env, OMP_UPDATER_EXECUTABLE: pinned.executable, OMP_UPDATER_HOST_VERSION: release.hostVersion,
+    }, "local");
     cleanTree(checkout, commitSha, env, true);
   }
   for (const { version } of manifest.versions) {
@@ -247,6 +249,11 @@ async function verify(checkout: string, staging: string, scratch: string, commit
   return { release, ...pinned, contentHash: binding.contentHash };
 }
 
+function workerRefusal(reason: string): string {
+  const allowed = reason.startsWith("verify-") ? isLocalCheckFailure(reason) : /^[a-z][a-z0-9-]{1,100}$/.test(reason);
+  return allowed ? reason : "local-release-check-failed";
+}
+
 export async function checkLocalRelease(checkout: string, staging: string, scratch: string, commitSha: string, alreadyVerified: boolean): Promise<CheckedLocalRelease> {
   const { root, assets, work } = await directories(checkout, staging, scratch, true);
   const env = isolatedEnvironment(work);
@@ -262,8 +269,7 @@ export async function checkLocalRelease(checkout: string, staging: string, scrat
   });
   const [code, output] = await Promise.all([child.exited, new Response(child.stdout).text()]);
   if (code !== 0 || child.signalCode) {
-    const reason = output.trim();
-    throw new Error(/^[a-z][a-z0-9-]{1,100}$/.test(reason) ? reason : "local-release-check-failed");
+    throw new Error(workerRefusal(output.trim()));
   }
   let checked: CheckedLocalRelease;
   try { checked = parseStrictJSON(output) as CheckedLocalRelease; } catch { throw new Error("local-release-proof-invalid"); }
@@ -309,8 +315,7 @@ if (import.meta.main) {
     const result = await verify(root, assets, work, commit, scanner, suite === "verified");
     console.log(JSON.stringify(result));
   } catch (error) {
-    const reason = error instanceof Error ? error.message : "";
-    console.log(/^[a-z][a-z0-9-]{1,100}$/.test(reason) ? reason : "local-release-check-failed");
+    console.log(workerRefusal(error instanceof Error ? error.message : ""));
     process.exitCode = 1;
   }
 }

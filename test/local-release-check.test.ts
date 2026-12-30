@@ -124,6 +124,38 @@ test("scratch must be empty and disjoint from both the checkout and staging", ()
   expect(await readFile(join(scratch, "caller"), "utf8")).toBe("keep");
 }));
 
+async function withScanner(run: () => Promise<void>) {
+  const scanner = await realpath(process.execPath);
+  const original = process.env.OMP_LOCAL_GITLEAKS;
+  const spawn = Bun.spawnSync;
+  const probe = spyOn(Bun, "spawnSync").mockImplementation(((args: string[], options: object) => {
+    if (args[0] === scanner && args[1] === "version") return { success: true, stdout: Buffer.from("8.30.1") };
+    return spawn(args, options);
+  }) as unknown as typeof Bun.spawnSync);
+  try {
+    process.env.OMP_LOCAL_GITLEAKS = scanner;
+    await run();
+  } finally {
+    probe.mockRestore();
+    if (original === undefined) delete process.env.OMP_LOCAL_GITLEAKS;
+    else process.env.OMP_LOCAL_GITLEAKS = original;
+  }
+}
+
+for (const [sent, received] of [
+  ["verify-test-exit-1-file-123456abcdef-case-1234567890abcdef-timeout", "verify-test-exit-1-file-123456abcdef-case-1234567890abcdef-timeout"],
+  ["verify-private-response-exit-1", "local-release-check-failed"],
+] as const) test(`release worker only accepts closed check diagnostics: ${sent}`, () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, staging, scratch } = await fixture(root);
+  await writeFile(join(checkout, "scripts/local-release-check.ts"), `console.log(${JSON.stringify(sent)});process.exit(1);`);
+  git(checkout, "add", "scripts/local-release-check.ts");
+  git(checkout, "commit", "-qm", "worker refusal");
+  const sha = git(checkout, "rev-parse", "HEAD");
+  await withScanner(async () => {
+    await expect(checkLocalRelease(checkout, staging, scratch, sha, false)).rejects.toMatchObject({ message: received });
+  });
+}), 15_000);
+
 test("a cold release worker reaches the pinned Bun check without populating its fresh HOME", () => withOwnedTemp("local-gate-", async root => {
   const { checkout, staging, scratch } = await fixture(root);
   for (const path of ["scripts", "src", "maintenance.config.json"]) {
@@ -134,23 +166,11 @@ test("a cold release worker reaches the pinned Bun check without populating its 
   git(checkout, "add", ".");
   git(checkout, "commit", "-qm", "cold worker");
   const sha = git(checkout, "rev-parse", "HEAD");
-  const scanner = await realpath(process.execPath);
-  const original = process.env.OMP_LOCAL_GITLEAKS;
-  const spawn = Bun.spawnSync;
-  const probe = spyOn(Bun, "spawnSync").mockImplementation(((args: string[], options: object) => {
-    if (args[0] === scanner && args[1] === "version") return { success: true, stdout: Buffer.from("8.30.1") };
-    return spawn(args, options);
-  }) as unknown as typeof Bun.spawnSync);
-  try {
-    process.env.OMP_LOCAL_GITLEAKS = scanner;
+  await withScanner(async () => {
     await expect(checkLocalRelease(checkout, staging, scratch, sha, false)).rejects.toThrow("local-bun-version-mismatch");
     expect(await readdir(scratch)).toEqual([]);
     expect(await readdir(staging)).toEqual([]);
-  } finally {
-    probe.mockRestore();
-    if (original === undefined) delete process.env.OMP_LOCAL_GITLEAKS;
-    else process.env.OMP_LOCAL_GITLEAKS = original;
-  }
+  });
 }), 15_000);
 
 test("a self-consistent catalog for a foreign commit cannot reach distribution", () => withOwnedTemp("local-gate-", async root => {

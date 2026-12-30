@@ -13,9 +13,57 @@ import { selectFixedHostAsset, verifyFixedHostBytes } from "../ci/prepare-host";
 import { expectedLock } from "./measurement-environment";
 import { secretFreeEnvironment } from "./policy";
 import { diagnostic } from "./diagnostics";
+import { asRecord } from "./json";
+
+// Keep `bun run check` intact: the manifest, not this observer, owns the order and exit status.
+const checkSteps = ["typecheck", "test", "coverage:check", "drift:check", "readme:check", "smoke", "smoke:panel", "release:check"];
+const checkFailure = /^verify-(check|typecheck|test|coverage-check|drift-check|readme-check|smoke|smoke-panel|release-check)(?:-timeout(?:-tree-unconfirmed)?)?-exit--?\d{1,10}((?:-file-[a-f0-9]{12})?-case-[a-f0-9]{16}(?:-timeout)?)?$/;
+export function isLocalCheckFailure(reason: string): boolean {
+  const match = checkFailure.exec(reason);
+  return !!match && (!match[2] || match[1] === "test");
+}
+
+async function localCheckTrace(worktree: string) {
+  const manifest = asRecord(await Bun.file(join(worktree, "package.json")).json());
+  const scripts = asRecord(manifest?.scripts);
+  const sequence = typeof scripts?.check === "string" ? scripts.check.split(" && ").map(command =>
+    checkSteps.find(name => command === `bun run ${name}`)) : [];
+  let next = 0, stage = "check", file = "", failed = "", testTimeout = false, expectTimeout = false;
+  const digest = (value: string, length: number) => createHash("sha256").update(value).digest("hex").slice(0, length);
+  return {
+    line(raw: string) {
+      const line = Bun.stripANSI(raw).trimEnd();
+      // Only fixed stage names or one-way identifiers can leave the child's stderr stream.
+      if (expectTimeout && line) {
+        testTimeout = /^\s*\^ this test timed out after \d+ms\.$/.test(line);
+        expectTimeout = false;
+      }
+      const step = sequence[next];
+      if (step && line.startsWith("$ ") && line.slice(2) === scripts?.[step]) {
+        stage = step;
+        next++;
+      }
+      // Nested scripts may print their own exit messages; they cannot change the active step.
+      if (stage !== "test" || failed) return;
+      const header = /^(?:\.[\\/])?([^:\r\n]+\.test\.ts):$/.exec(line)?.[1];
+      if (header) file = header.replaceAll("\\", "/");
+      const title = /^\(fail\) (.+?)(?: \[\d+(?:\.\d+)?(?:ms|s)\])?$/.exec(line)?.[1];
+      if (title) { failed = title; expectTimeout = true; }
+    },
+    reason(code: number, timedOut: boolean, treeUnconfirmed: boolean) {
+      const timeout = treeUnconfirmed ? "-timeout-tree-unconfirmed" : timedOut ? "-timeout" : "";
+      let reason = `verify-${stage.replaceAll(":", "-")}${timeout}-exit-${code}`;
+      if (stage === "test" && failed) {
+        if (file) reason += `-file-${digest(file, 12)}`;
+        reason += `-case-${digest(failed, 16)}${testTimeout ? "-timeout" : ""}`;
+      }
+      return reason;
+    },
+  };
+}
 
 // Keep nearby test output, not Bun's often much longer list of skipped tests.
-async function checkDiagnostic(stream: ReadableStream<Uint8Array>): Promise<string> {
+async function checkDiagnostic(stream: ReadableStream<Uint8Array>, signal: AbortSignal, observe?: (line: string) => void): Promise<string> {
   const decoder = new TextDecoder();
   let pending = "";
   let recent: string[] = [];
@@ -28,6 +76,7 @@ async function checkDiagnostic(stream: ReadableStream<Uint8Array>): Promise<stri
     selected.push(safe); size += safe.length + 3;
   };
   const accept = (line: string) => {
+    if (observe) return observe(line);
     if (/\(skip\)/.test(line)) return;
     if (/\(fail\)/.test(line)) {
       for (const first of errorHead) add(first);
@@ -41,23 +90,63 @@ async function checkDiagnostic(stream: ReadableStream<Uint8Array>): Promise<stri
       if (recent.length > 8) recent.shift();
     }
   };
-  for await (const bytes of stream) {
-    const parts = (pending + decoder.decode(bytes, { stream: true })).split("\n");
-    pending = parts.pop()!.slice(0, 500);
-    for (const line of parts) accept(line.slice(0, 500));
+  // Never fingerprint a partial title (the cut may be in the variable elapsed-time suffix).
+  const limit = observe ? 16_384 : 500;
+  const reader = stream.getReader();
+  const cancel = () => { void reader.cancel(); };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const parts = (pending + decoder.decode(value, { stream: true })).split("\n");
+      pending = parts.pop()!.slice(0, limit + 1);
+      for (const line of parts) if (!observe || line.length <= limit) accept(line.slice(0, limit));
+    }
+    pending += decoder.decode();
+    if (!signal.aborted && pending && (!observe || pending.length <= limit)) accept(pending.slice(0, limit));
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    reader.releaseLock();
   }
-  pending += decoder.decode();
-  if (pending) accept(pending);
   if (!selected.length) { for (const line of errorHead) add(line); for (const line of recent) add(line); }
   return selected.map(line => `| ${line}`).join("\n");
 }
 
-export async function runVerificationCheck(worktree: string, timeout: number, environment: Record<string, string | undefined>): Promise<void> {
-  const child = Bun.spawn(["bun", "run", "check"], { cwd: worktree, env: { ...secretFreeEnvironment(), ...environment }, stdout: "pipe", stderr: "pipe" });
-  const timer = setTimeout(() => child.kill(), timeout);
+export async function runVerificationCheck(
+  worktree: string, timeout: number, environment: Record<string, string | undefined>, mode: "local" | "hosted" = "hosted",
+): Promise<void> {
+  const trace = mode === "local" ? await localCheckTrace(worktree) : undefined;
+  const child = Bun.spawn(["bun", "run", "check"], {
+    cwd: worktree, env: { ...secretFreeEnvironment(), ...environment }, stdout: trace ? "ignore" : "pipe", stderr: "pipe",
+  });
+  const deadline = new AbortController();
+  let treeUnconfirmed = false;
+  const timer = setTimeout(() => {
+    // Only the live verification child is a safe root for Windows process-tree termination.
+    const running = child.exitCode === null && !child.signalCode;
+    if (trace && process.platform === "win32") {
+      treeUnconfirmed = true;
+      const system = process.env.SystemRoot;
+      if (running && system) {
+        try {
+          const kill = Bun.spawnSync([join(system, "System32", "taskkill.exe"), "/PID", String(child.pid), "/T", "/F"], {
+            stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 5000, env: { SystemRoot: system },
+          });
+          treeUnconfirmed = !kill.success || kill.exitedDueToTimeout || !!kill.signalCode;
+        } catch { /* Missing or inaccessible taskkill: retain the explicit unconfirmed status. */ }
+      }
+    }
+    if (running && child.exitCode === null && !child.signalCode) child.kill();
+    // Descendants may hold the pipes open even after the runner has exited.
+    deadline.abort();
+  }, timeout);
   try {
-    const [stdout, stderr, code] = await Promise.all([checkDiagnostic(child.stdout), checkDiagnostic(child.stderr), child.exited]);
-    if (code !== 0) {
+    const [stdout, stderr, code] = await Promise.all([
+      child.stdout ? checkDiagnostic(child.stdout, deadline.signal) : "", checkDiagnostic(child.stderr, deadline.signal, trace?.line), child.exited,
+    ]);
+    if (code !== 0 || child.signalCode || deadline.signal.aborted) {
+      if (trace) throw new Error(trace.reason(code, deadline.signal.aborted, treeUnconfirmed));
       if (!process.env.OMP_LOCAL_ACCEPTED_SHA) console.error(`verify-build-smoke-failed\n${[stderr, stdout].filter(Boolean).join("\n")}`);
       throw new Error("verify-build-smoke-failed");
     }
@@ -71,7 +160,9 @@ function policyPaths(worktree: string, policy: ControllerPolicy, candidate: Cand
   return paths.approved;
 }
 
-export async function verifyCandidate(checkout: string, root: string, policy: ControllerPolicy, readToken?: string): Promise<Candidate> {
+export async function verifyCandidate(
+  checkout: string, root: string, policy: ControllerPolicy, readToken?: string, mode: "local" | "hosted" = "hosted",
+): Promise<Candidate> {
   const candidate = await validateBundle(root);
   if (candidate.headSha) throw new Error("candidate-already-verified");
   const worktree = await createCandidateWorktree(checkout, candidate.baseSha);
@@ -134,7 +225,9 @@ export async function verifyCandidate(checkout: string, root: string, policy: Co
     const executable = join(nativeRoot, process.platform === "win32" ? "omp.exe" : "omp");
     await writeFile(executable, bytes, { flag: "wx", mode: 0o700 });
     step("build-smoke");
-    await runVerificationCheck(worktree, policy.deadlinesMs.verification, { OMP_UPDATER_EXECUTABLE: executable, OMP_UPDATER_HOST_VERSION: candidate.upstreamVersion });
+    await runVerificationCheck(worktree, policy.deadlinesMs.verification, {
+      OMP_UPDATER_EXECUTABLE: executable, OMP_UPDATER_HOST_VERSION: candidate.upstreamVersion,
+    }, mode);
     step("commit-proof");
     const tree = intendedTree(worktree, candidate.baseSha, finalPaths);
     const headSha = commitApproved(worktree, finalPaths, `chore: support OMP ${candidate.upstreamVersion}`, candidate.baseSha, tree);

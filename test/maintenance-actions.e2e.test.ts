@@ -166,6 +166,113 @@ test("verification preserves the failed assertion without putting subprocess out
   expect(JSON.stringify(outcome)).not.toContain("skip");
 }, 30000);
 
+describe("local verification", () => {
+  const chain = {
+    check: "bun run typecheck && bun run test && bun run smoke:panel",
+    typecheck: `bun -e "await Bun.write('typecheck.done', 'ok')"`,
+    test: "bun test --parallel=1",
+    "smoke:panel": `bun -e "await Bun.write('panel.done', 'ok')"`,
+  };
+
+  async function run(root: string, scripts: Record<string, string>, timeout = 15000) {
+    await writeFile(join(root, "package.json"), JSON.stringify({ scripts }));
+    const logger = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await runVerificationCheck(root, timeout, {}, "local");
+    } finally {
+      const calls = logger.mock.calls.length;
+      logger.mockRestore();
+      expect(calls).toBe(0);
+    }
+  }
+
+  test("hashes a single failed test and stops before panel smoke", async () => {
+    const root = await directory();
+    const file = "test/private.test.ts";
+    const title = "private case marker";
+    await mkdir(join(root, "test"));
+    await writeFile(join(root, file), `import { test } from "bun:test";\ntest("${title}", () => { throw new Error("private assertion text"); });`);
+    await expect(run(root, chain)).rejects.toMatchObject({
+      message: `verify-test-exit-1-file-${sha(file).slice(0, 12)}-case-${sha(title).slice(0, 16)}`,
+    });
+    expect(await Bun.file(join(root, "panel.done")).exists()).toBe(false);
+  }, 30000);
+
+  const timedTitle = "private timed case";
+  // The child Bun runner must emit its own timeout diagnostic; parent fake timers cannot trigger it.
+  const timedCase = `test("${timedTitle}", async () => { await Bun.sleep(300); }, 40);`;
+  const timedFile = "timing.test.ts";
+  const testOnly = { check: "bun run test", test: chain.test };
+
+  test("keeps the full first failure name without borrowing a later timeout", async () => {
+    const root = await directory();
+    const title = "private first case " + "x".repeat(520) + " end";
+    await writeFile(join(root, timedFile), `import { test } from "bun:test";
+      test("${title}", () => { throw new Error("private assertion text"); });
+      ${timedCase}`);
+    await expect(run(root, testOnly)).rejects.toMatchObject({
+      message: `verify-test-exit-1-file-${sha(timedFile).slice(0, 12)}-case-${sha(title).slice(0, 16)}`,
+    });
+  }, 30000);
+
+  test("marks a single Bun test timeout on the failed case", async () => {
+    const root = await directory();
+    const file = "сбой таймера.test.ts";
+    await writeFile(join(root, file), `import { test } from "bun:test";\n${timedCase}`);
+    await expect(run(root, testOnly)).rejects.toMatchObject({
+      message: `verify-test-exit-1-file-${sha(file).slice(0, 12)}-case-${sha(timedTitle).slice(0, 16)}-timeout`,
+    });
+  }, 30000);
+
+  test("reports panel smoke exit without private stderr", async () => {
+    const root = await directory();
+    await expect(run(root, {
+      check: "bun run smoke:panel",
+      "smoke:panel": `bun -e "console.error('private panel details'); process.exit(7)"`,
+    })).rejects.toMatchObject({ message: "verify-smoke-panel-exit-7" });
+  }, 30000);
+
+  test("attributes a timeout to the started typecheck without private output", async () => {
+    const root = await directory();
+    await writeFile(join(root, "typecheck.ts"), `
+      import { writeFileSync } from "node:fs";
+      writeFileSync("typecheck.started", String(process.pid));
+      console.error("private typecheck details");
+      console.error('error: script "smoke:panel" exited with code 7');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5000);
+    `);
+    let reason = "";
+    try {
+      await run(root, {
+        check: "bun run typecheck && bun run smoke:panel",
+        typecheck: "bun typecheck.ts",
+        "smoke:panel": chain["smoke:panel"],
+      }, 1500);
+    } catch (error) { reason = (error as Error).message; }
+    const pidFile = Bun.file(join(root, "typecheck.started"));
+    const started = await pidFile.exists();
+    if (started && process.platform === "win32") {
+      const pid = Number(await pidFile.text());
+      expect(pid).toBeGreaterThan(0);
+      let probeError: unknown;
+      try { process.kill(pid, 0); } catch (error) { probeError = error; }
+      expect(probeError).toMatchObject({ code: "ESRCH" });
+    }
+    expect(reason).toMatch(started ? /^verify-typecheck-timeout-exit-\d+$/ : /^verify-(check|typecheck)-timeout-exit-\d+$/);
+  }, 15000);
+
+  test("runs panel smoke after passing tests", async () => {
+    const root = await directory();
+    await writeFile(join(root, "pass.test.ts"), `import { test, expect } from "bun:test";
+      test("typecheck finished before tests", async () => {
+        expect(await Bun.file("typecheck.done").text()).toBe("ok");
+        expect(await Bun.file("panel.done").exists()).toBe(false);
+      });`);
+    await run(root, chain);
+    expect(await readFile(join(root, "panel.done"), "utf8")).toBe("ok");
+  }, 30000);
+});
+
 describe("hosted artifact boundary", () => {
   test("rejects duplicate keys, traversal, unexpected fields and prereleases", () => {
     expect(() => parseStrictJSON('{"a":1,"a":2}')).toThrow();

@@ -6,7 +6,7 @@ import config from "../../maintenance.config.json";
 import { fixedHostAssetName, selectFixedHostAsset } from "../ci/prepare-host";
 import { git, stableVersion, validateBundle, writeBundleManifest, type Candidate } from "./actions-bundle";
 import { prepareCandidate, PreparationError, validatePublishedCandidate } from "./actions-candidate";
-import { verifyCandidate } from "./actions-verify";
+import { isLocalCheckFailure, verifyCandidate } from "./actions-verify";
 import { CATALOG_PATH, parseCatalogJSON } from "./catalog";
 import type { ControllerPolicy } from "./contracts";
 import { asRecord, parseStrictJSON, readPath } from "./json";
@@ -33,7 +33,7 @@ const workerPolicy = validatePolicy(config);
 class Refusal extends Error {}
 function failure(error: unknown, fallback: string): Error {
   if (error instanceof Refusal || error instanceof PreparationError || error instanceof ModelRequestError) return new Error(error.message);
-  if (error instanceof Error && /^(?:github-http-[1-5]\d\d|native-release-unavailable|verify-build-smoke-failed)$/.test(error.message)) return new Error(error.message);
+  if (error instanceof Error && (isLocalCheckFailure(error.message) || /^(?:github-http-[1-5]\d\d|native-release-unavailable)$/.test(error.message))) return new Error(error.message);
   return new Error(fallback);
 }
 
@@ -223,11 +223,11 @@ const workerReasons: Readonly<Record<string, true>> = {
   "candidate-root-invalid": true, "candidate-version-mismatch": true, "candidate-head-missing": true,
   "candidate-bundle-invalid": true, "candidate-repository-mismatch": true, "candidate-base-mismatch": true,
   "candidate-validation-failed": true, "accepted-pin-invalid": true, "accepted-version-invalid": true,
-  "native-release-unavailable": true, "verify-build-smoke-failed": true, "verify-failed": true,
+  "native-release-unavailable": true, "verify-failed": true,
 };
 function isWorkerReason(reason: unknown): reason is string {
   if (typeof reason !== "string") return false;
-  if (Object.hasOwn(workerReasons, reason) || /^github-http-[1-5]\d\d$/.test(reason)) return true;
+  if (Object.hasOwn(workerReasons, reason) || isLocalCheckFailure(reason) || /^github-http-[1-5]\d\d$/.test(reason)) return true;
   const detail = /^prepare-failed:(?:preflight|output|worktree|install|upgrade|manifest|export|snapshot|input|save|cleanup):(.+)$/.exec(reason)?.[1];
   return !!detail && /^(?:ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|EEXIST|ENOSPC|EMFILE|ENAMETOOLONG|EIO|ERR_INVALID_ARG_TYPE|ERR_OUT_OF_RANGE|(?:Syntax|Type|Range)?Error|unclassified|retained-source-drift:\d+\.\d+\.\d+-(?:win32|darwin|linux))$/.test(detail);
 }
@@ -261,7 +261,7 @@ async function runWorker(args: readonly string[]): Promise<string> {
   if (saved.runId !== runId || (stage === "verify" && saved.headSha)) throw new Refusal("candidate-origin-invalid");
   if (stage === "recover" && !saved.headSha) throw new Refusal("candidate-head-missing");
   assertClone(checkout, baseSha, workerPolicy, stage === "verify");
-  const verified = stage === "verify" ? await verifyCandidate(checkout, root, workerPolicy) : saved;
+  const verified = stage === "verify" ? await verifyCandidate(checkout, root, workerPolicy, undefined, "local") : saved;
   const published = await validatePublishedCandidate(checkout, root, workerPolicy);
   // verifyCandidate rewrites files[] on disk, but its return value still has the input file list.
   // Only a sealed recovery manifest can be compared in full with independently validated bytes.

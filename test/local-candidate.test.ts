@@ -201,7 +201,7 @@ const catalogFile = (root: string) => join(root, "data/src/translations/ru-catal
 // Stand in for the expensive clone/verify subprocesses, not the bundle, translator, model client or cache.
 function preparedWorkers(settings: BaselineSnapshot["settings"], catalog: LocalePack["settings"] = {}) {
   const workers: { args: string[]; env: Record<string, string> }[] = [];
-  const plan = { platform: "win32", failVerify: false, workers };
+  const plan = { platform: "win32", verifyFailure: "", workers };
   spyOn(Bun, "spawn").mockImplementation(((args: string[], options: {
     env: Record<string, string>; ipc(message: unknown, worker: { disconnect(): void }): void;
   }) => {
@@ -219,7 +219,7 @@ function preparedWorkers(settings: BaselineSnapshot["settings"], catalog: Locale
         await writeBundleManifest(root, { ...candidate, headSha: undefined, baseSha: args.at(-3)!, upstreamVersion: version, runId: args.at(-1)! });
       } else if (stage !== "verify") throw new Error("unexpected worker");
       const { promise, resolve } = Promise.withResolvers<number>();
-      if (stage === "verify" && plan.failVerify) options.ipc({ reason: "verify-failed" }, { disconnect: () => resolve(1) });
+      if (stage === "verify" && plan.verifyFailure) options.ipc({ reason: plan.verifyFailure }, { disconnect: () => resolve(1) });
       else options.ipc({ value: stage === "prepare" ? "0.11.0" : "b".repeat(40) }, { disconnect: () => resolve(0) });
       return promise;
     })();
@@ -243,14 +243,18 @@ function transport(...responses: Response[]) {
   return paths;
 }
 
+function coveredWorkers() {
+  return preparedWorkers({ mode }, { mode: { variants: [{
+    sourceHash: mode.sourceHash, label: "Режим", description: "Текущий режим", platforms: ["win32"], observedIn: ["18.13.3"],
+  }] } });
+}
+
 test("a covered source reaches isolated verification without a model or a private transcript", async () => {
   await isolated(async (checkout, root) => {
     const originalHome = process.env.HOME;
     const stages: string[] = [];
     const network = spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network access"));
-    const { workers } = preparedWorkers({ mode }, { mode: { variants: [{
-      sourceHash: mode.sourceHash, label: "Режим", description: "Текущий режим", platforms: ["win32"], observedIn: ["18.13.3"],
-    }] } });
+    const { workers } = coveredWorkers();
     const head = await prepareLocalCandidate(checkout, root, baseSha, "18.13.4", policy, async stage => {
       expect(process.env.HOME).toBe(originalHome);
       stages.push(stage);
@@ -262,6 +266,20 @@ test("a covered source reaches isolated verification without a model or a privat
     expect((await Bun.file(catalogFile(root)).json()).settings.mode.variants[0].observedIn).toEqual(["18.13.3", "18.13.4"]);
     const bundle = await validateBundle(root);
     expect(bundle.files.some(file => /(?:requests|responses)\.json/.test(file.path))).toBe(false);
+  });
+});
+
+for (const [failure, expected] of [
+  ["verify-test-exit-1-file-123456abcdef-case-1234567890abcdef", "verify-test-exit-1-file-123456abcdef-case-1234567890abcdef"],
+  ["verify-smoke-panel-timeout-exit-143", "verify-smoke-panel-timeout-exit-143"],
+  ["verify-test-exit-1-file-123456abcdef-case-private-response", "candidate-worker-failed"],
+  ["verify-private-response-exit-1", "candidate-worker-failed"],
+] as const) test(`verification IPC only forwards fixed stages, status and fingerprints: ${failure}`, async () => {
+  await isolated(async (checkout, root) => {
+    const plan = coveredWorkers();
+    plan.verifyFailure = failure;
+    await expect(prepareLocalCandidate(checkout, root, baseSha, "18.13.4", policy, async () => {}, {}, progressFor(root)))
+      .rejects.toMatchObject({ message: expected });
   });
 });
 
@@ -277,11 +295,11 @@ test("a 402 on the next path and a failed verification never rebuy accepted text
     await expect(run(root, model)).rejects.toThrow(/^model-http-402$/);
     expect(paths).toEqual(["first", "second"]);
     await rm(root, { recursive: true });
-    plan.failVerify = true;
+    plan.verifyFailure = "verify-failed";
     await expect(run(root, model)).rejects.toThrow(/^verify-failed$/);
     expect(paths).toEqual(["first", "second", "second"]);
     progress.retryBlocked = true;
-    plan.failVerify = false;
+    plan.verifyFailure = "";
     plan.platform = "linux";
     const fresh = join(progress.root, "fresh");
     expect(await run(fresh, {})).toBe("b".repeat(40));
