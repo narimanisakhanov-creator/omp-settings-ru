@@ -1,6 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { GIT_NULL_CONFIG } from "../scripts/maintenance/policy";
 import { join } from "node:path";
 import { checkLocalRelease, checkPublishedSource, requireLocalGitleaks, type CheckedLocalRelease } from "../scripts/local-release-check";
@@ -123,6 +123,35 @@ test("scratch must be empty and disjoint from both the checkout and staging", ()
   await expect(check(scratch)).rejects.toThrow("local-release-directory-not-empty");
   expect(await readFile(join(scratch, "caller"), "utf8")).toBe("keep");
 }));
+
+test("a cold release worker reaches the pinned Bun check without populating its fresh HOME", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, staging, scratch } = await fixture(root);
+  for (const path of ["scripts", "src", "maintenance.config.json"]) {
+    await cp(join(import.meta.dir, "..", path), join(checkout, path), { recursive: true });
+  }
+  // Stop the real worker immediately after the second directory and Git checks, before scanning or installing.
+  await writeFile(join(checkout, "package.json"), JSON.stringify({ packageManager: "bun@0.0.0" }));
+  git(checkout, "add", ".");
+  git(checkout, "commit", "-qm", "cold worker");
+  const sha = git(checkout, "rev-parse", "HEAD");
+  const scanner = await realpath(process.execPath);
+  const original = process.env.OMP_LOCAL_GITLEAKS;
+  const spawn = Bun.spawnSync;
+  const probe = spyOn(Bun, "spawnSync").mockImplementation(((args: string[], options: object) => {
+    if (args[0] === scanner && args[1] === "version") return { success: true, stdout: Buffer.from("8.30.1") };
+    return spawn(args, options);
+  }) as unknown as typeof Bun.spawnSync);
+  try {
+    process.env.OMP_LOCAL_GITLEAKS = scanner;
+    await expect(checkLocalRelease(checkout, staging, scratch, sha, false)).rejects.toThrow("local-bun-version-mismatch");
+    expect(await readdir(scratch)).toEqual([]);
+    expect(await readdir(staging)).toEqual([]);
+  } finally {
+    probe.mockRestore();
+    if (original === undefined) delete process.env.OMP_LOCAL_GITLEAKS;
+    else process.env.OMP_LOCAL_GITLEAKS = original;
+  }
+}), 15_000);
 
 test("a self-consistent catalog for a foreign commit cannot reach distribution", () => withOwnedTemp("local-gate-", async root => {
   const { checkout, scratch, checked } = await fixture(root);

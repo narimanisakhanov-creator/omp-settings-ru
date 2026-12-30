@@ -256,7 +256,9 @@ export async function checkLocalRelease(checkout: string, staging: string, scrat
   // clone: runInstalledSmoke resolves its PTY driver (and hence pi-natives) relative to that module.
   const worker = join(root, "scripts/local-release-check.ts");
   const child = Bun.spawn([process.execPath, "--no-install", "--no-env-file", worker, "--isolated", assets, commitSha, alreadyVerified ? "verified" : "check"], {
-    cwd: work, env: { ...env, OMP_LOCAL_GITLEAKS: scanner }, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: deadlines.release,
+    // Bun otherwise populates HOME/.bun while loading imports, before the worker can verify that work is empty.
+    cwd: work, env: { ...env, OMP_LOCAL_GITLEAKS: scanner, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+    stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: deadlines.release,
   });
   const [code, output] = await Promise.all([child.exited, new Response(child.stdout).text()]);
   if (code !== 0 || child.signalCode) {
