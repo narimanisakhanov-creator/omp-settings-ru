@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ControllerPolicy } from "./contracts";
 import { GitHub } from "./github";
+import { secretFreeEnvironment } from "./policy";
 import { asRecord, parseStrictJSON } from "./json";
 import { isTranslationAccessDenial, outcomeArtifactName, parseOutcome, type MaintenanceOutcome } from "./outcome";
 import { parseCandidate, validateBundle, type Candidate } from "./actions-bundle";
@@ -65,12 +66,27 @@ export function validateOrigin(candidate: Candidate, runValue: unknown, artifact
   const repo = asRecord(run?.repository); const origin = asRecord(artifact?.workflow_run);
   if (!run || !artifact || String(run.id) !== candidate.runId || String(run.run_attempt) !== candidate.runAttempt || run.path !== ".github/workflows/upstream-watch.yml" || !["schedule", "workflow_dispatch"].includes(String(run.event)) || run.head_branch !== "main" || run.head_sha !== candidate.baseSha || repo?.full_name !== candidate.repository || String(artifact.id) !== artifactId || artifact.expired !== false || artifact.name !== `maintenance-${candidate.upstreamVersion}-${candidate.runId}-${candidate.runAttempt}` || String(origin?.id) !== candidate.runId || origin?.head_sha !== candidate.baseSha) throw new Error("artifact-origin-invalid");
 }
-export function secretFreeEnvironment(): Record<string, string | undefined> {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) if (/TOKEN|SECRET|PASSWORD|API_KEY|AUTHORIZATION|CREDENTIAL/i.test(key) || key.startsWith("GIT_CONFIG_")) delete env[key];
-  delete env.GIT_ASKPASS; delete env.SSH_ASKPASS;
-  env.GIT_TERMINAL_PROMPT = "0";
-  return env;
+// Windows bsdtar understands other formats too. Accept only a PKZIP local header, never
+// a tarball masquerading as a GitHub artifact, and bound the listing before parsing it.
+async function zipListing(zip: string, timeout: number, reason: string): Promise<string[]> {
+  const file = await open(zip, "r");
+  try {
+    const signature = Buffer.alloc(4);
+    if ((await file.stat()).size > 256 * 1024 * 1024 || (await file.read(signature)).bytesRead !== 4 || signature.readUInt32LE() !== 0x04034b50) throw new Error(reason);
+  } finally { await file.close(); }
+  const listing = Bun.spawnSync(zipCommand(zip), { env: secretFreeEnvironment(), stdout: "pipe", stderr: "ignore", timeout, maxBuffer: 1024 * 1024 });
+  if (!listing.success || listing.exitedDueToMaxBuffer || listing.exitedDueToTimeout) throw new Error(reason);
+  return listing.stdout.toString().replace(/\r?\n$/, "").split(/\r?\n/);
+}
+
+// The local Windows release runs the historical evidence tests with the same restricted PATH.
+// bsdtar reads ZIP entries to stdout; never extract an untrusted archive into a directory.
+function zipCommand(zip: string, entry?: string): string[] {
+  if (process.platform === "win32") {
+    const tar = join(process.env.SystemRoot!, "System32", "tar.exe");
+    return entry ? [tar, "-xOf", zip, "--", entry] : [tar, "-tf", zip];
+  }
+  return entry ? ["unzip", "-p", zip, entry] : ["unzip", "-Z1", zip];
 }
 export class HostedGitHub {
   readonly checks: GitHub;
@@ -281,9 +297,9 @@ export class HostedGitHub {
             if (code !== 0) throw new Error("maintenance-outcome-unavailable");
           } finally { clearTimeout(timer); }
           await writeFile(zip, Buffer.concat(chunks, size));
-          const listing = Bun.spawnSync(["unzip", "-Z1", zip], { env: secretFreeEnvironment(), stdout: "pipe", stderr: "ignore", timeout: this.policy.deadlinesMs.command });
-          if (listing.exitCode !== 0 || listing.stdout.toString().trim() !== "maintenance-outcome.json") throw new Error("maintenance-outcome-invalid");
-          const entry = Bun.spawn(["unzip", "-p", zip, "maintenance-outcome.json"], { env: secretFreeEnvironment(), stdout: "pipe", stderr: "ignore" });
+          const listing = await zipListing(zip, this.policy.deadlinesMs.command, "maintenance-outcome-invalid");
+          if (listing.length !== 1 || listing[0] !== "maintenance-outcome.json") throw new Error("maintenance-outcome-invalid");
+          const entry = Bun.spawn(zipCommand(zip, "maintenance-outcome.json"), { env: secretFreeEnvironment(), stdout: "pipe", stderr: "ignore" });
           const entryTimer = setTimeout(() => entry.kill(), this.policy.deadlinesMs.command);
           const bytes: Uint8Array[] = []; let length = 0;
           try {
@@ -303,7 +319,7 @@ export class HostedGitHub {
   }
   async download(identity: MaintenanceIdentity): Promise<string> {
     const extract = async (zip: string, path: string, limit: number): Promise<Uint8Array> => {
-      const child = Bun.spawn(["unzip", "-p", zip, path], { env: secretFreeEnvironment(), stdout: "pipe", stderr: "ignore" });
+      const child = Bun.spawn(zipCommand(zip, path), { env: secretFreeEnvironment(), stdout: "pipe", stderr: "ignore" });
       const timer = setTimeout(() => child.kill(), this.policy.deadlinesMs.command);
       const chunks: Uint8Array[] = []; let size = 0;
       try {
@@ -329,9 +345,8 @@ export class HostedGitHub {
         diagnostic("github-command", { ...failure, route: "repos/{owner}/{repo}/actions/artifacts/{artifact_id}/zip", method: "GET", elapsedMs: Math.round(performance.now() - started), exitCode: code, timedOut });
         if (code !== 0) throw new Error("artifact-download-refused");
       } finally { clearTimeout(timer); }
-      const listing = Bun.spawnSync(["unzip", "-Z1", zip], { env: secretFreeEnvironment(), stdout: "pipe", stderr: "pipe" });
-      if (listing.exitCode) throw new Error("artifact-zip-invalid");
-      const paths = listing.stdout.toString().trim().split("\n").filter(path => !path.endsWith("/"));
+      const listing = await zipListing(zip, this.policy.deadlinesMs.command, "artifact-zip-invalid");
+      const paths = listing.filter(path => !path.endsWith("/"));
       if (paths.length > 2001 || new Set(paths).size !== paths.length || !paths.includes("candidate.json")) throw new Error("artifact-zip-invalid");
       const manifest = await extract(zip, "candidate.json", 1024 * 1024);
       if (createHash("sha256").update(manifest).digest("hex") !== identity.manifestSha256) throw new Error("artifact-manifest-mismatch");
@@ -339,9 +354,11 @@ export class HostedGitHub {
       await this.origin(candidate, identity.artifactId);
       if (paths.sort().join("\0") !== ["candidate.json", ...candidate.files.map(file => file.path)].sort().join("\0")) throw new Error("artifact-zip-unlisted");
       const output = join(root, "bundle"); await mkdir(output);
+      let total = 0;
       for (const path of paths) {
         const entry = path === "candidate.json" ? manifest : await extract(zip, path, 64 * 1024 * 1024);
-        await mkdir(dirname(join(output, path)), { recursive: true }); await writeFile(join(output, path), entry);
+        if (path !== "candidate.json" && (total += entry.length) > 256 * 1024 * 1024) throw new Error("artifact-size-exceeded");
+        await mkdir(dirname(join(output, path)), { recursive: true }); await writeFile(join(output, path), entry, {flag: "wx"});
       }
       await validateBundle(output); return output;
     } catch (error) { await rm(root, { recursive: true, force: true }); throw error; }

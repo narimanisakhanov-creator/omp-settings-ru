@@ -1,2 +1,4 @@
 # Synthetic noncredential sentinel previously used by the repository-content privacy test.
 f0282ece9d749de161dd206d5cd4325e2389d6b1:test/check-repository.test.ts:github-pat:88
+# SHA-256 of the public auth.unpausedProviders UI metadata (19.8.9-win32.json, computeSourceHash).
+52baa5d1831c7f8f8ae71bc8c10f07cba752bbd1:scripts/maintenance/translate.ts:generic-api-key:47

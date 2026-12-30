@@ -1,6 +1,4 @@
 import { createHash } from "node:crypto";
-import { writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
 import { diagnostic, diagnosticDownload, githubCommandMetadata, githubFailure } from "./maintenance/diagnostics";
 
 export interface MarketplaceGithubSource {
@@ -214,9 +212,7 @@ export function decideMarketplaceIndexPublish(current: IndexPluginIdentity | nul
 }
 
 /**
- * Load a catalog and prove it against the live published release before anything
- * mutates a remote. Both entry points (`--generate` and the publisher) use this, so a
- * hand-written catalog cannot bypass the release/check/asset proof.
+ * Verify historical hosted release evidence. Local publication never requires a workflow run.
  *
  * When a catalog file is supplied its exact bytes are hashed here and bound to the
  * `marketplace.json` asset digest of the release, so a local file cannot be accepted as
@@ -254,24 +250,6 @@ export function selectRelease(rows: unknown, tag: string): unknown {
 }
 
 /**
- * The release payload for a tag, drafts included.
- *
- * Drafts are invisible on the tag route, so the listing is the lookup. It is paginated
- * because a repository with more than one page of releases must still find an older tag
- * instead of reporting it as missing.
- */
-export function findRelease(tag: string, repository = REPOSITORY): unknown {
-  for (let page = 1; page <= 10; page += 1) {
-    const rows = JSON.parse(runGh([`repos/${repository}/releases?per_page=100&page=${page}`])) as unknown;
-    if (!Array.isArray(rows)) throw new Error("marketplace-releases-unreadable");
-    const found = rows.find(row => readField(row, "tag_name") === tag);
-    if (found !== undefined) return found;
-    if (rows.length < 100) break;
-  }
-  throw new Error("marketplace-release-not-found");
-}
-
-/**
  * Download a release asset through the authenticated API.
  *
  * A draft release has no public download path, so `browser_download_url` cannot be used
@@ -284,33 +262,6 @@ export async function downloadReleaseAsset(repository: string, assetId: number, 
   diagnostic("github-command", { route: "repos/{owner}/{repo}/releases/assets/{asset_id}", method: "GET", ...failure, elapsedMs: Math.round(performance.now() - started), exitCode: result.exitCode });
   if (result.exitCode !== 0) throw new Error(`marketplace-asset-download-failed:${failure.httpStatus ?? failure.networkCategory ?? "command"}`);
   return new Uint8Array(result.stdout);
-}
-
-interface RawRelease { readonly tag: string; readonly draft: boolean; readonly prerelease: boolean; readonly published: boolean; readonly assets: readonly {id: number; name: string; digest: string | null}[] }
-
-/**
- * Read a release payload. The tag comes from the payload (`tag_name`) rather than from the
- * caller's argument, so the `/releases/latest` route reports the tag that is actually served.
- */
-function readRelease(raw: unknown, repository: string): RawRelease {
-  const tag = readField(raw, "tag_name");
-  if (typeof tag !== "string" || !/^v\d+\.\d+\.\d+$/.test(tag)) throw new Error("marketplace-release-tag-invalid");
-  const rawAssets = readField(raw, "assets");
-  const assets = Array.isArray(rawAssets) ? rawAssets.flatMap(asset => {
-    const id = readField(asset, "id");
-    const name = readField(asset, "name");
-    const digest = readField(asset, "digest");
-    if (!Number.isSafeInteger(id) || typeof name !== "string") return [];
-    return [{id: id as number, name, digest: typeof digest === "string" ? digest : null}];
-  }) : [];
-  return {tag, draft: readField(raw, "draft") === true, prerelease: readField(raw, "prerelease") === true, published: typeof readField(raw, "published_at") === "string", assets};
-}
-
-function requireCheckRun(repository: string, runId: string, targetCommitSha: string): void {
-  const checks = JSON.parse(runGh([`repos/${repository}/actions/runs/${runId}`])) as unknown;
-  const head = readField(checks, "head_sha");
-  const passed = readField(checks, "status") === "completed" && readField(checks, "conclusion") === "success" && readField(checks, "path") === ".github/workflows/check.yml" && readField(readField(checks, "repository"), "full_name") === repository && head === targetCommitSha;
-  if (!passed) throw new Error("marketplace-workflow-proof-invalid");
 }
 
 export type CheckRunOutcome = {kind: "succeeded"; id: string} | {kind: "failed"; conclusion: string} | {kind: "pending"};
@@ -333,113 +284,6 @@ export function checkRunOutcome(rows: unknown, sha: string): CheckRunOutcome {
   const failed = checks.find(row => readField(row, "status") === "completed");
   if (failed) return {kind: "failed", conclusion: String(readField(failed, "conclusion"))};
   return {kind: "pending"};
-}
-
-/**
- * Wait for the exact release commit's `check.yml` run instead of querying once.
- *
- * `check.yml` runs on the exact-head branch push and on the merge/main push; it has no tag trigger. The
- * release workflow may finish before the main-push check run does, so a single completed-only query races.
- * Polling keeps the gate genuine: a failed or absent exact-SHA run still refuses, only timing is patient.
- */
-export async function waitForCheckRun(repository: string, sha: string, timeoutMs: number): Promise<string> {
-  if (!SHA.test(sha)) throw new Error("marketplace-check-run-sha-invalid");
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000) throw new Error("marketplace-check-run-timeout-invalid");
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const runs = JSON.parse(runGh([`repos/${repository}/actions/runs?head_sha=${sha}&per_page=100`])) as unknown;
-    const outcome = checkRunOutcome(readField(runs, "workflow_runs"), sha);
-    if (outcome.kind === "succeeded") return outcome.id;
-    if (outcome.kind === "failed") throw new Error(`marketplace-check-run-not-successful:${outcome.conclusion}`);
-    if (Date.now() >= deadline) throw new Error("marketplace-check-run-timeout");
-    await Bun.sleep(15_000);
-  }
-}
-
-/**
- * Prove a catalog that is still attached to a draft release.
- *
- * Every byte is re-read through the authenticated asset API and re-hashed here, so the
- * receipt describes the downloaded assets rather than trusting release metadata.
- */
-export async function draftCatalogEvidence(tag: string, runId: string, repository = REPOSITORY): Promise<{evidence: PrepublicationEvidence; catalogBytes: Uint8Array}> {
-  if (!/^v\d+\.\d+\.\d+$/.test(tag) || !/^\d+$/.test(runId)) throw new Error("marketplace-release-reference-invalid");
-  const release = readRelease(findRelease(tag, repository), repository);
-  if (release.tag !== tag) throw new Error("marketplace-release-tag-mismatch");
-  const version = tag.slice(1);
-  const targetCommitSha = tagCommit(repository, tag);
-  requireCheckRun(repository, runId, targetCommitSha);
-  const archive = release.assets.find(asset => asset.name === `omp-settings-ru-${version}.tgz`);
-  const sums = release.assets.find(asset => asset.name === "SHA256SUMS");
-  const catalogAsset = release.assets.find(asset => asset.name === CATALOG_ASSET);
-  if (!archive || !sums || !catalogAsset) throw new Error("marketplace-release-assets-missing");
-  const [archiveBytes, sumsBytes, catalogBytes] = await Promise.all([
-    downloadReleaseAsset(repository, archive.id),
-    downloadReleaseAsset(repository, sums.id),
-    downloadReleaseAsset(repository, catalogAsset.id),
-  ]);
-  const archiveSha256 = sha256Bytes(archiveBytes);
-  const sumsSha256 = sha256Bytes(sumsBytes);
-  const checksum = new TextDecoder().decode(sumsBytes).split(/\r?\n/).map(line => line.trim().split(/\s+/, 2)).find(parts => parts[1] === archive.name)?.[0] ?? "";
-  return {
-    catalogBytes,
-    evidence: {
-      tag,
-      version,
-      targetCommitSha,
-      draft: release.draft,
-      prerelease: release.prerelease,
-      published: release.published,
-      checksPassed: true,
-      checksHeadSha: targetCommitSha,
-      assets: release.assets.map(asset => ({name: asset.name, digest: asset.digest, browserDownloadUrl: `https://github.com/${repository}/releases/download/${tag}/${asset.name}`})),
-      archiveSha256,
-      sumsSha256,
-      sumsArchiveSha256: checksum,
-      catalogSha256: sha256Bytes(catalogBytes),
-    },
-  };
-}
-
-/**
- * The identity the channel currently serves, read from the latest published release.
- *
- * A release without a catalog asset is the legacy branch-published channel: its identity is
- * still well defined by the release tag and that tag's commit, so the monotonic comparison
- * stays honest instead of silently accepting an unknown channel. A catalog asset that exists
- * but cannot be parsed is a malformed channel and refuses here rather than being ignored.
- */
-export async function servedChannelIdentity(repository = REPOSITORY, token?: string): Promise<IndexPluginIdentity | null> {
-  const started = performance.now();
-  const listed = Bun.spawnSync(["gh", "api", `repos/${repository}/releases/latest`], {env: token ? {...process.env, GH_TOKEN: token} : process.env, stdout: "pipe", stderr: "pipe", timeout: 30_000});
-  const failure = listed.exitCode === 0 ? {} : githubFailure(listed.stderr.toString());
-  diagnostic("github-command", { route: "repos/{owner}/{repo}/releases/latest", method: "GET", ...failure, elapsedMs: Math.round(performance.now() - started), exitCode: listed.exitCode });
-  if (listed.exitCode !== 0) {
-    if (/HTTP 404/.test(listed.stderr.toString())) return null;
-    throw new Error(`marketplace-served-release-unavailable:${failure.httpStatus ?? failure.networkCategory ?? "command"}`);
-  }
-  const release = readRelease(JSON.parse(listed.stdout.toString()) as unknown, repository);
-  const catalogAsset = release.assets.find(asset => asset.name === CATALOG_ASSET);
-  if (!catalogAsset) return {version: release.tag.slice(1), sha: tagCommit(repository, release.tag, token)};
-  const bytes = await downloadReleaseAsset(repository, catalogAsset.id, token);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(new TextDecoder().decode(bytes));
-  } catch {
-    throw new Error("marketplace-served-catalog-malformed");
-  }
-  return catalogIdentity(parsed, "marketplace-served");
-}
-
-function usage(): never {
-  throw new Error("usage: --build --version V --commit SHA --output FILE | --validate --catalog FILE --tag vVERSION --check-run RUN_ID | --generate --tag vVERSION --check-run RUN_ID --output FILE | --wait-check-run --tag vVERSION --timeout-ms N | --prepublication --tag vVERSION --check-run RUN_ID [--catalog FILE] | --served");
-}
-
-function arg(args: string[], name: string): string {
-  const index = args.indexOf(name);
-  const value = index >= 0 ? args[index + 1] : undefined;
-  if (!value || value.startsWith("--")) usage();
-  return value;
 }
 
 export function runGh(args: string[], token?: string): string {
@@ -514,39 +358,3 @@ async function releaseEvidence(tag: string, runId: string, repository: string, t
   };
 }
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
-  if (args.includes("--build")) {
-    const catalog = buildMarketplaceCatalog({version: arg(args, "--version"), commitSha: arg(args, "--commit"), repository: REPOSITORY, description: "Русский перевод панели /settings OMP"});
-    await writeFile(resolve(arg(args, "--output")), JSON.stringify(catalog, null, 2) + "\n", "utf8");
-    console.log(JSON.stringify({ok: true, catalog}, null, 2));
-    return;
-  }
-  if (args.includes("--served")) {
-    console.log(JSON.stringify({ok: true, identity: await servedChannelIdentity()}, null, 2));
-    return;
-  }
-  if (args.includes("--wait-check-run")) {
-    const tag = arg(args, "--tag");
-    const repository = REPOSITORY;
-    const runId = await waitForCheckRun(repository, tagCommit(repository, tag), Number(arg(args, "--timeout-ms")));
-    console.log(JSON.stringify({ok: true, checkRun: runId}, null, 2));
-    return;
-  }
-  if (args.includes("--prepublication")) {
-    const {evidence, catalogBytes} = await draftCatalogEvidence(arg(args, "--tag"), arg(args, "--check-run"));
-    const catalogPath = args.includes("--catalog") ? arg(args, "--catalog") : undefined;
-    const catalog = catalogPath === undefined ? JSON.parse(new TextDecoder().decode(catalogBytes)) as unknown : await Bun.file(catalogPath).json() as unknown;
-    const errors = validatePrepublicationCatalog(catalog, evidence);
-    console.log(JSON.stringify({ok: errors.length === 0, errors, catalog, release: evidence}, null, 2));
-    if (errors.length > 0) process.exit(1);
-    return;
-  }
-  if (!args.includes("--generate") && !args.includes("--validate")) usage();
-  const generate = args.includes("--generate");
-  const { catalog, release } = await loadVerifiedCatalog(arg(args, "--tag"), arg(args, "--check-run"), generate ? undefined : arg(args, "--catalog"));
-  console.log(JSON.stringify({ ok: true, errors: [], catalog, release }, null, 2));
-  if (generate) await writeFile(resolve(arg(args, "--output")), JSON.stringify(catalog, null, 2) + "\n", "utf8");
-}
-
-if (import.meta.main) await main();

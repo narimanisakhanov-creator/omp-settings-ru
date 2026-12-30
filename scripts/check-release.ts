@@ -1,12 +1,9 @@
 import { resolve } from "node:path";
 import { verifyVariantReviews } from "./verify-variant-reviews";
+import { packPackage } from "./npm-pack";
 
 // Inspect npm's actual allowlisted package, without creating an archive or publishing.
-const command = process.platform === "win32" ? ["cmd.exe", "/d", "/s", "/c", "npm.cmd pack --dry-run --json --ignore-scripts"] : ["npm", "pack", "--dry-run", "--json", "--ignore-scripts"];
-const child = Bun.spawn(command, { stdout: "pipe", stderr: "pipe" });
-const out = await new Response(child.stdout).text();
-const err = await new Response(child.stderr).text();
-if (await child.exited !== 0) throw new Error("package-list-failed: " + err);
+const out = await packPackage(process.cwd());
 const report = JSON.parse(out) as Array<{ files: Array<{ path: string }> }> | Record<string, { files: Array<{ path: string }> }>;
 const packages = Array.isArray(report) ? report : Object.values(report);
 const files = packages[0]!.files.map(file => file.path).sort();

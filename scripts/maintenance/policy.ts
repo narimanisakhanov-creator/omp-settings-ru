@@ -11,11 +11,24 @@ import type { ControllerPolicy, SourcePlatform } from "./contracts";
 
 const PLATFORMS: readonly SourcePlatform[] = ["win32", "darwin", "linux"];
 
-export async function runGit(args: readonly string[], cwd?: string): Promise<{code: number; stdout: string; stderr: string}> {
+// Windows Git rejects node:os.devNull (a Win32 device path) as an invalid configuration file.
+export const GIT_NULL_CONFIG = process.platform === "win32" ? "NUL" : "/dev/null";
+
+/** Never re-enable global Git config while removing untrusted GIT_CONFIG_* overrides. */
+export function secretFreeEnvironment(): Record<string, string | undefined> {
   const env = { ...process.env };
-  for (const key of Object.keys(env)) if (/TOKEN|SECRET|PASSWORD|API_KEY|AUTHORIZATION|CREDENTIAL/i.test(key) || key.startsWith("GIT_CONFIG_")) delete env[key];
+  for (const key of Object.keys(env)) if (/TOKEN|SECRET|PASSWORD|API_KEY|AUTHORIZATION|CREDENTIAL|^GIT_CONFIG_|^OMP_LOCAL_/i.test(key)) delete env[key];
   delete env.GIT_ASKPASS; delete env.SSH_ASKPASS;
-  const child = Bun.spawn(["git", ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  env.GIT_TERMINAL_PROMPT = "0";
+  if (process.env.OMP_LOCAL_ACCEPTED_SHA || process.env.GIT_CONFIG_NOSYSTEM === "1") {
+    env.GIT_CONFIG_NOSYSTEM = "1";
+    env.GIT_CONFIG_GLOBAL = GIT_NULL_CONFIG;
+  }
+  return env;
+}
+
+export async function runGit(args: readonly string[], cwd?: string): Promise<{code: number; stdout: string; stderr: string}> {
+  const child = Bun.spawn(["git", ...args], { cwd, env: secretFreeEnvironment(), stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),

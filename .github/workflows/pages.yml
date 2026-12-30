@@ -1,17 +1,6 @@
 name: Pages
 on:
-  push:
-    branches: [main]
-    paths:
-      - site/**
-      - assets/**
-      - docs/screenshots/**
-      - test/fixtures/host-snapshots/**
-      - src/translations/**
-      - scripts/build-site.ts
-      - scripts/maintenance/paths.ts
-      - scripts/maintenance/policy.ts
-      - .github/workflows/pages.yml
+  # The site is separate from local maintenance; a release must not start a hosted job.
   workflow_dispatch:
 
 permissions:

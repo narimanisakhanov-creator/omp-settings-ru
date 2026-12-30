@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseStrictJSON, asRecord } from "./json";
 import { SNAPSHOT_PLATFORMS, SUPPORTED_HOSTS, snapshotPath } from "./paths";
+import { secretFreeEnvironment } from "./policy";
 
 export interface Candidate {
   readonly schemaVersion: 1;
@@ -65,11 +66,7 @@ export async function validateBundle(root: string): Promise<Candidate> {
   return candidate;
 }
 function gitBytes(cwd: string, args: readonly string[]): Uint8Array {
-  const sanitized = { ...process.env };
-  for (const key of Object.keys(sanitized)) if (/TOKEN|SECRET|PASSWORD|API_KEY|AUTHORIZATION|CREDENTIAL/i.test(key) || key.startsWith("GIT_CONFIG_")) delete sanitized[key];
-  delete sanitized.GIT_ASKPASS; delete sanitized.SSH_ASKPASS;
-  sanitized.GIT_TERMINAL_PROMPT = "0";
-  const child = Bun.spawnSync(["git", ...args], { cwd, env: sanitized, stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawnSync(["git", ...args], { cwd, env: secretFreeEnvironment(), stdout: "pipe", stderr: "pipe" });
   if (child.exitCode !== 0) throw new Error(`git-operation-refused:${args[0]}`);
   return child.stdout;
 }
@@ -91,13 +88,19 @@ export function validateCandidateTree(checkout: string, root: string, candidate:
   git(checkout, ["fetch", "--no-tags", join(root, "candidate.bundle"), "refs/heads/maintenance-candidate"]);
   if (git(checkout, ["rev-list", "--parents", "-n", "1", candidate.headSha]) !== `${candidate.headSha} ${candidate.baseSha}`) throw new Error("candidate-parent-mismatch");
   if (git(checkout, ["log", "-1", "--format=%s", candidate.headSha]) !== `chore: support OMP ${candidate.upstreamVersion}`) throw new Error("candidate-message-mismatch");
-  const entries = git(checkout, ["diff", "--raw", "--no-abbrev", "--no-renames", candidate.baseSha, candidate.headSha]).split("\n").filter(Boolean);
+  const paths = candidateDeltaPaths(checkout, candidate.baseSha, candidate.headSha, allowed);
+  const patch = Bun.spawnSync(["git", "diff", "--binary", "--full-index", "--no-renames", candidate.baseSha, candidate.headSha], { cwd: checkout, stdout: "pipe", stderr: "pipe" });
+  if (patch.exitCode || !Buffer.from(patch.stdout).equals(readFileSync(join(root, "candidate.patch")))) throw new Error("candidate-patch-mismatch");
+  return paths;
+}
+
+/** Both a bundle and a later clone must contain only regular, non-executable additions or edits. */
+export function candidateDeltaPaths(checkout: string, baseSha: string, headSha: string, allowed: readonly string[]): readonly string[] {
+  const entries = git(checkout, ["diff", "--raw", "--no-abbrev", "--no-renames", baseSha, headSha]).split("\n").filter(Boolean);
   for (const entry of entries) {
     const [metadata, path] = entry.split("\t");
     if (!path || !allowed.includes(path) || !/^:100644 100644 [a-f0-9]{40} [a-f0-9]{40} M$|^:000000 100644 0{40} [a-f0-9]{40} A$/.test(metadata!)) throw new Error(`candidate-path-forbidden:${path}`);
   }
   if (entries.length === 0) throw new Error("candidate-diff-empty");
-  const patch = Bun.spawnSync(["git", "diff", "--binary", "--full-index", "--no-renames", candidate.baseSha, candidate.headSha], { cwd: checkout, stdout: "pipe", stderr: "pipe" });
-  if (patch.exitCode || !Buffer.from(patch.stdout).equals(readFileSync(join(root, "candidate.patch")))) throw new Error("candidate-patch-mismatch");
   return entries.map(entry => entry.split("\t")[1]!);
 }

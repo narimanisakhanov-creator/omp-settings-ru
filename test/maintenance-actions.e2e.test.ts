@@ -14,7 +14,7 @@ import { validatePublishedCandidate, verifyCommittedArtifacts } from "../scripts
 import * as candidateValidation from "../scripts/maintenance/actions-candidate";
 import { verifyCandidate } from "../scripts/maintenance/actions-verify";
 import { trustedReleaseDocuments, verifyReleaseDocuments } from "../scripts/maintenance/release-documents";
-import { SUPPORTED_HOSTS } from "../scripts/maintenance/paths";
+import { SNAPSHOT_DIR, SUPPORTED_HOSTS, snapshotPath } from "../scripts/maintenance/paths";
 import { identitiesOf, markerPairsOf, catalogDelta, readCatalogAtCommit, translationIdentitiesOf } from "../scripts/maintenance/semantic";
 import type { BaselineSnapshot } from "../src/report";
 import { computeSourceHash } from "../src/source";
@@ -30,6 +30,71 @@ async function directory() { const root = await mkdtemp(join(tmpdir(), "hosted-a
 function git(cwd: string, ...args: string[]) { const p = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.test", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.test" } }); if (p.exitCode) throw new Error(p.stderr.toString()); return p.stdout.toString().trim(); }
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 function manifest(baseSha = "a".repeat(40), headSha?: string) { return { schemaVersion: 1 as const, repository: "narimanisakhanov-creator/omp-settings-ru", runId: "123", runAttempt: "2", baseSha, upstreamVersion: "18.9.0", releaseVersion: "0.6.0", semanticReview: "disabled" as const, ...(headSha ? { headSha } : {}), files: [] }; }
+
+describe("prepareCandidate re-exports the target support window", () => {
+  function snapshot(version: string, platform: string, values: string[]): BaselineSnapshot {
+    const options = values.map(value => ({ value, label: value, description: null }));
+    const source = { tab: "General", group: null, label: "Mode", description: `${version} ${platform}`, warning: null, options };
+    return { version, platform, settings: { mode: { sourceHash: computeSourceHash(source), ...source } } };
+  }
+
+  async function fixture(drift?: string) {
+    const root = await directory();
+    await mkdir(join(root, SNAPSHOT_DIR), { recursive: true });
+    await mkdir(join(root, "scripts"));
+    await writeFile(join(root, "package.json"), JSON.stringify({ name: "prepare-fixture", version: "0.5.0", private: true }));
+    const registry: Record<string, BaselineSnapshot> = {};
+    async function host(version: string) {
+      const alias = `omp-host-${version.replaceAll(".", "")}`;
+      const baselines: Record<string, string> = {};
+      for (const platform of FIXTURE_PLATFORMS) {
+        const baseline = snapshot(version, platform, ["auto", "legacy"]);
+        const bytes = JSON.stringify(baseline, null, 2) + "\n";
+        await writeFile(join(root, snapshotPath(version, platform)), bytes);
+        baselines[platform] = sha(bytes);
+        if (version === "18.8.4") continue;
+        const changed = version === "18.8.5" || drift === `${version}-${platform}`;
+        registry[`${alias}-${platform}`] = changed ? snapshot(version, platform, ["auto"]) : baseline;
+      }
+      return { version, package: alias, platforms: FIXTURE_PLATFORMS, baselines };
+    }
+    const versions = [await host("18.8.5"), await host("18.8.6"), await host("18.8.7")];
+    await writeFile(join(root, SUPPORTED_HOSTS), JSON.stringify({ schemaVersion: 1, versions, historical: [await host("18.8.4")] }));
+    for (const platform of FIXTURE_PLATFORMS) registry[`omp-host-1890-${platform}`] = snapshot("18.9.0", platform, ["auto", "new"]);
+    await writeFile(join(root, "scripts/upgrade-host.ts"), `await Bun.write("registry.json", ${JSON.stringify(JSON.stringify(registry))});`);
+    await writeFile(join(root, "scripts/matrix-registry-worker.ts"), `
+      import { writeFile } from "node:fs/promises";
+      const [alias, version, platform, output] = process.argv.slice(2);
+      const snapshot = (await Bun.file("registry.json").json())[alias + "-" + platform];
+      if (snapshot.version !== version) throw new Error("wrong host");
+      await writeFile(output, JSON.stringify(snapshot), { encoding: "utf8", flag: "wx" });
+    `);
+    fixtureGit(root, ["init", "-q", "-b", "main"]);
+    fixtureGit(root, ["config", "--local", "core.autocrlf", "false"]);
+    fixtureGit(root, ["add", "."]); fixtureGit(root, ["commit", "-qm", "support window"]);
+    const candidate = manifest(fixtureGit(root, ["rev-parse", "HEAD"]));
+    const output = join(root, "artifact");
+    return { output, prepare: () => candidateValidation.prepareCandidate(root, output, candidate, validatePolicy(rawPolicy)) };
+  }
+
+  for (const pair of ["18.8.6-win32", "18.8.7-linux"]) {
+    test(`blocks changed options on ${pair} before handing off translation input`, async () => {
+      const { output, prepare } = await fixture(pair);
+      await expect(prepare()).rejects.toMatchObject({ message: `prepare-failed:snapshot:retained-source-drift:${pair}` });
+      for (const file of ["input.json", "candidate.json"]) expect(await Bun.file(join(output, file)).exists()).toBe(false);
+    }, 30000);
+  }
+
+  test("keeps both retained hosts and the candidate, ignoring evicted drift and history", async () => {
+    const { output, prepare } = await fixture();
+    await prepare();
+    const { snapshots } = await Bun.file(join(output, "input.json")).json();
+    const expected = ["18.8.6", "18.8.7", "18.9.0"].flatMap(version => FIXTURE_PLATFORMS.map(platform =>
+      snapshot(version, platform, ["auto", version === "18.9.0" ? "new" : "legacy"])));
+    expect(snapshots).toHaveLength(9);
+    expect(snapshots).toEqual(expect.arrayContaining(expected));
+  }, 30000);
+});
 
 test("prepare CLI keeps failures private and preserves primary failure when cleanup fails", async () => {
   const root = await directory();

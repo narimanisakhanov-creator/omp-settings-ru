@@ -11,6 +11,10 @@ export interface TranslationInput {
   readonly snapshots: readonly BaselineSnapshot[];
   readonly catalog: LocalePack;
   readonly request: (messages: readonly ModelMessage[]) => Promise<ModelJSONResponse>;
+  readonly progress?: {
+    read(path: string, sourceHash: string): { failures: number; accepted?: unknown } | undefined;
+    save(path: string, sourceHash: string, failures: number, accepted?: TranslationBody): void;
+  };
   readonly onAccepted?: (messages: readonly ModelMessage[], response: ModelJSONResponse) => Promise<void>;
 }
 export interface TranslationResult {
@@ -147,19 +151,25 @@ function reviewMessages(path: string, source: Source, body: TranslationBody, glo
 }
 
 async function requestTranslation(input: TranslationInput, path: string, source: Source, original: ModelMessage[]): Promise<TranslationBody> {
+  const cached = input.progress?.read(path, source.sourceHash);
+  // Recheck the exact schema and technical literals. A corrupt row never triggers a paid replacement.
+  if (cached?.accepted !== undefined) return strictBody(cached.accepted, source, path);
+  let failures = cached?.failures ?? 0;
+  if (failures >= MAX_TRANSLATION_ATTEMPTS) throw new Error("translation-attempts-exhausted");
   let messages = original;
-  for (let attempt = 1; ; attempt++) {
+  for (;;) {
     let translated: ModelJSONResponse;
     let body: TranslationBody;
     try {
       translated = await input.request(messages);
       body = strictBody(translated.value, source, path);
     } catch (error) {
-      if (attempt >= MAX_TRANSLATION_ATTEMPTS) throw error;
       const mismatch = error instanceof ModelRequestError && error.code === "model-content-invalid-json"
         ? { code: error.code, path, expected: "One strict JSON object with unique keys, without Markdown or surrounding text." }
         : error instanceof TranslationMismatch ? error : undefined;
       if (!mismatch) throw error;
+      input.progress?.save(path, source.sourceHash, failures + 1);
+      if (++failures >= MAX_TRANSLATION_ATTEMPTS) throw input.progress ? new Error("translation-attempts-exhausted") : error;
       const { code, path: field, expected } = mismatch;
       const feedback = code === "translation-technical-literal-mismatch"
         ? { literalMismatch: { path: field, expected } }
@@ -168,6 +178,7 @@ async function requestTranslation(input: TranslationInput, path: string, source:
       messages = [original[0]!, { role: "user", content: JSON.stringify({ ...request, ...feedback, instruction: "Translate the complete source again. Match the indicated field's exact technical literals, placeholders, JSON keys or value type as specified. Do not echo feedback." }) }];
       continue;
     }
+    input.progress?.save(path, source.sourceHash, failures, body);
     await input.onAccepted?.(messages, translated);
     return body;
   }

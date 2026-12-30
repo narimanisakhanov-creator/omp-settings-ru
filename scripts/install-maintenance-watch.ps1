@@ -1,337 +1,433 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-    Installs (or removes) the omp-settings-ru maintenance watcher task.
-
+    Install a per-user local maintenance task from the accepted clean main. -WhatIf only plans.
+    -Orca binds a trusted snapshot instead of registering a task. -Uninstall affects only the selected binding.
 .DESCRIPTION
-    The installer resolves absolute tool paths once, verifies that the accepted `main` carries the
-    same watcher bytes that would be installed, copies the watcher into
-    %LOCALAPPDATA%\omp-settings-ru\maintenance and registers one per-user scheduled task that runs
-    the installed copy every ten minutes.
-
-    It never edits a checkout, never runs git commands, never changes execution policy and never
-    overwrites a scheduled task that is not its own.
-
-    `-Uninstall` removes only the task. The runtime copy, config, state and log stay in place.
-
-    `-WhatIf` performs every read and validation, prints the plan, and changes nothing.
-
-.PARAMETER Uninstall
-    Remove the scheduled task registered by this installer.
-
-.PARAMETER GhPath
-    Absolute path to the GitHub CLI. Defaults to the `gh` command resolved from PATH.
+    The switch is a single registration, not a rewrite of the running task's files. Reinstall
+    from a newly accepted main when the controller or any pinned tool changes. No self-update.
 #>
-[CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
-param(
-    [switch]$Uninstall,
-    [string]$GhPath
-)
+[CmdletBinding(SupportsShouldProcess = $true)]
+param([switch]$Uninstall, [switch]$Orca, [string]$InstallationId, [string]$GitPath, [string]$GhPath, [string]$BunPath, [string]$NpmPath, [string]$GitleaksPath)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-
-# The installer prints one JSON line; keep non-ASCII paths intact under Windows PowerShell 5.1.
-try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
-
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch [IO.IOException] { } # No console on scheduled hosts.
+$script:Repository = 'narimanisakhanov-creator/omp-settings-ru'
 $script:TaskName = 'omp-settings-ru-upstream-watch'
-$script:WatcherName = 'watch.ps1'
-$script:RemoteWatcherPath = 'scripts/maintenance-watch.ps1'
-$script:Branch = 'main'
-$script:Workflow = 'upstream-watch.yml'
-$script:Registry = 'https://registry.npmjs.org'
-$script:TaskArguments = '-NoProfile -NonInteractive -File "{0}" -Once'
 
-function Get-WatchRoot {
-    $localAppData = [Environment]::GetEnvironmentVariable('LOCALAPPDATA')
-    if ([string]::IsNullOrWhiteSpace($localAppData)) { throw 'localappdata-unavailable' }
-    return [IO.Path]::Combine($localAppData, 'omp-settings-ru', 'maintenance')
-}
-
-function Get-InstallerCode {
-    param($ErrorRecord)
-    $message = ''
-    if ($null -ne $ErrorRecord) {
-        if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $message = [string]$ErrorRecord.Exception.Message }
-        else { $message = [string]$ErrorRecord }
+# Registration and removal must never take their target or authority from a mutable watcher.
+function Get-InstallerTask {
+    try { $tasks = @(Get-ScheduledTask -TaskPath '\' -ErrorAction Stop) }
+    catch { throw 'scheduled-tasks-unavailable' }
+    foreach ($task in $tasks) {
+        if ($task.TaskPath -eq '\' -and $task.TaskName -eq $script:TaskName) { return $task }
     }
-    if ([string]::IsNullOrEmpty($message) -or $message.Length -gt 120) { return 'unexpected-failure' }
-    if ($message -match '^[a-z][a-z0-9-]*(:[A-Za-z0-9._/-]+)?$') { return $message }
-    return 'unexpected-failure'
 }
 
-function Write-InstallerResult {
-    param([string]$Decision, [hashtable]$Fields)
-    $payload = [ordered]@{ decision = $Decision }
-    foreach ($key in @($Fields.Keys | Sort-Object)) {
-        $value = $Fields[$key]
-        if ($null -ne $value) { $payload[$key] = $value }
-    }
-    Write-Output (ConvertTo-Json -InputObject $payload -Depth 5 -Compress)
+function Get-TaskArguments([string]$Root, [string]$Id, [string]$WatcherHash) {
+    $path = [IO.Path]::Combine($Root, 'trusted', $Id, 'snapshot\scripts\maintenance-watch.ps1')
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($path))
+    $command = '$ErrorActionPreference=''Stop''; $p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(''{0}'')); ' +
+        '$f=[IO.File]::OpenRead($p); try {{ if ((Get-FileHash -InputStream $f -Algorithm SHA256).Hash -ne ''{1}'') ' +
+        '{{ @{{decision=''watcher-integrity-failed'';exitCode=1}} | ConvertTo-Json -Compress; exit 1 }}; ' +
+        '& $p -Once; exit $LASTEXITCODE }} finally {{ $f.Dispose() }}'
+    return '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' + ($command -f $encoded, $WatcherHash) + '"'
 }
 
-function Get-NormalizedText {
-    param([string]$Text)
-    if ($null -eq $Text) { return '' }
-    $normalized = $Text.Replace("`r`n", "`n").Replace("`r", "`n")
-    # Line-ending style and the trailing newline of a streamed file are not content changes.
-    return $normalized.TrimEnd([char[]]@("`n"))
-}
-
-function Get-TextHash {
-    param([string]$Text)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
+function Get-InstallerOwnership($Task, [string]$Root, [string]$Power, $Identity) {
+    if ($null -eq $Task) { return 'absent' }
     try {
-        $bytes = [Text.Encoding]::UTF8.GetBytes((Get-NormalizedText $Text))
-        return ([BitConverter]::ToString($sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant()
-    }
-    finally { $sha.Dispose() }
-}
-
-function Get-FileTextHash {
-    param([string]$Path)
-    return Get-TextHash ([IO.File]::ReadAllText($Path))
-}
-
-function Resolve-ToolPath {
-    param([string]$Explicit, [string]$Name)
-    if (-not [string]::IsNullOrWhiteSpace($Explicit)) {
-        if (-not (Test-Path -LiteralPath $Explicit -PathType Leaf)) { throw ($Name + '-not-found') }
-        return (Resolve-Path -LiteralPath $Explicit).Path
-    }
-    $command = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue
-    if ($null -eq $command) { throw ($Name + '-not-found') }
-    $source = [string]$command.Source
-    if ([string]::IsNullOrWhiteSpace($source)) { throw ($Name + '-not-found') }
-    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw ($Name + '-not-found') }
-    return (Resolve-Path -LiteralPath $source).Path
-}
-
-function Invoke-External {
-    param([string]$Gh, [string[]]$GhArguments)
-    $previousPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $merged = @(& $Gh @GhArguments 2>&1)
-        $code = $LASTEXITCODE
-        $out = New-Object System.Collections.ArrayList
-        $err = New-Object System.Collections.ArrayList
-        foreach ($item in $merged) {
-            if ($item -is [System.Management.Automation.ErrorRecord]) { [void]$err.Add([string]$item.Exception.Message) }
-            else { [void]$out.Add([string]$item) }
+        $principal = $Task.Principal
+        if ($Task.TaskPath -ne '\' -or $Task.TaskName -ne $script:TaskName -or @($Task.Actions).Count -ne 1 -or
+            $principal.RunLevel -ne 'Limited' -or $principal.LogonType -ne 'Interactive') { return 'conflict' }
+        $user = [string]$principal.UserId
+        if ($user -ne $Identity.Name -and $user -ne $Identity.User.Value) {
+            if ($user -ne $env:USERNAME -or [Security.Principal.NTAccount]::new($user).Translate([Security.Principal.SecurityIdentifier]) -ne $Identity.User) { return 'conflict' }
         }
-        return [pscustomobject]@{ Code = $code; Stdout = ($out -join [Environment]::NewLine); Stderr = ($err -join [Environment]::NewLine) }
+        $action = @($Task.Actions)[0]
+        if ($action.WorkingDirectory) { return 'conflict' }
+        if (-not $Task.Description) {
+            $legacy = '-NoProfile -NonInteractive -File "' + [IO.Path]::Combine($Root, 'watch.ps1') + '" -Once'
+            if ($action.Execute -eq $Power -and $action.Arguments -eq $legacy) { return 'legacy' }
+            # Older desktop tasks used a windowless wrapper. Match the entire invocation without
+            # ever loading the wrapper, its interpreter, or the legacy watcher during migration.
+            $python = [IO.Path]::Combine($env:LOCALAPPDATA, 'Programs\Python\Python312\pythonw.exe')
+            $runner = [IO.Path]::Combine($env:LOCALAPPDATA, 'OrcaTaskRunner\run.pyw')
+            $wrapped = '-I -S "' + $runner + '" "' + $Power + '" ' + $legacy
+            if ($action.Execute -eq $python -and $action.Arguments -cmatch '\A-I -S ' -and $action.Arguments -eq $wrapped) { return 'legacy' }
+            return 'conflict'
+        }
+        if ($action.Execute -ne $Power) { return 'conflict' }
+        if ($Task.Description -cmatch '\Aomp-settings-ru:local:([0-9a-f]{64}):([0-9a-f]{64})\z' -and
+            $action.Arguments -ceq (Get-TaskArguments $Root $Matches[1] $Matches[2])) { return 'match' }
+    } catch { return 'conflict' }
+    return 'conflict'
+}
+
+function Get-SwitchMutex([string]$Root, [switch]$CrossSession) {
+    $scope = 'Local'
+    if ($CrossSession) { $Root = $Root.ToUpperInvariant(); $scope = 'Global' }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $digest = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Root)) }
+    finally { $sha.Dispose() }
+    return $scope + '\omp-settings-ru-maintenance-' + [BitConverter]::ToString($digest, 0, 8).Replace('-', '').ToLowerInvariant()
+}
+
+function Invoke-SetupCommand([string]$File, [string]$Arguments, [string]$Directory) {
+    $process = [Diagnostics.Process]::new()
+    try {
+        $start = $process.StartInfo
+        $start.FileName = $File
+        $start.Arguments = $Arguments
+        $start.WorkingDirectory = $Directory
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+        $envs = $start.EnvironmentVariables
+        $allowed = @('SystemRoot','WINDIR','USERPROFILE','APPDATA','LOCALAPPDATA','TEMP','TMP','USERNAME','USERDOMAIN',
+            'ProgramFiles','ProgramFiles(x86)','ProgramData','CommonProgramFiles','SystemDrive','PROCESSOR_ARCHITECTURE')
+        foreach ($name in @($envs.Keys)) { if ($name -notin $allowed) { $envs.Remove($name) } }
+        $envs['PATH'] = [Environment]::SystemDirectory + ';' + [IO.Path]::GetDirectoryName($File)
+        $envs['ComSpec'] = [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe')
+        $envs['GH_TELEMETRY'] = 'false'
+        $envs['GH_PROMPT_DISABLED'] = '1'
+        $envs['GH_NO_UPDATE_NOTIFIER'] = '1'
+        $envs['GIT_CONFIG_NOSYSTEM'] = '1'
+        $envs['GIT_CONFIG_GLOBAL'] = 'NUL'
+        $envs['GIT_OPTIONAL_LOCKS'] = '0'
+        $envs['GIT_TERMINAL_PROMPT'] = '0'
+        if (-not $process.Start()) { throw 'setup-command-failed' }
+        $out = $process.StandardOutput.ReadToEndAsync()
+        $err = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+        if (-not $process.WaitForExit(30000)) { $process.Kill(); throw 'setup-command-timeout' }
+        if (-not $out.Wait(5000) -or -not $err.Wait(5000)) { throw 'setup-command-timeout' }
+        return [pscustomobject]@{ Code = $process.ExitCode; Stdout = $out.Result.TrimEnd([char[]]"`r`n") }
+    } finally { $process.Dispose() }
+}
+
+function Resolve-SetupTool([string]$Checkout, [string]$Name, [string]$Explicit) {
+    $path = $Explicit
+    if (-not $path) {
+        $tools = @(Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue)
+        if (-not $tools.Count) { throw 'tool-not-found' }
+        $path = $tools[0].Source
     }
-    finally { $ErrorActionPreference = $previousPreference }
-}
-
-function Get-RepositorySlug {
-    param([string]$CheckoutRoot)
-    $packagePath = [IO.Path]::Combine($CheckoutRoot, 'package.json')
-    if (-not (Test-Path -LiteralPath $packagePath -PathType Leaf)) { throw 'repository-unknown' }
-    $package = $null
-    try { $package = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($packagePath)) } catch { throw 'repository-unknown' }
-    if ($null -eq $package) { throw 'repository-unknown' }
-    $repository = $package.PSObject.Properties['repository']
-    if ($null -eq $repository -or $null -eq $repository.Value) { throw 'repository-unknown' }
-    $url = [string]$repository.Value.url
-    if ($url -notmatch 'github\.com[:/]([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(\.git)?$') { throw 'repository-unknown' }
-    return ($Matches[1] + '/' + $Matches[2])
-}
-
-function Get-RemoteText {
-    param([string]$Gh, [string]$Repository, [string]$Path, [string]$Ref)
-    $result = Invoke-External -Gh $Gh -GhArguments @('api', '-H', 'Accept:application/vnd.github.raw', ('repos/{0}/contents/{1}?ref={2}' -f $Repository, $Path, $Ref))
-    if ($result.Code -ne 0) { return $null }
-    return [string]$result.Stdout
-}
-
-function Test-AcceptedMain {
-    param([string]$Gh, [string]$Repository, [string]$LocalHash)
-    $remote = Get-RemoteText -Gh $Gh -Repository $Repository -Path $script:RemoteWatcherPath -Ref $script:Branch
-    if ($null -eq $remote) { return $false }
-    return ((Get-TextHash $remote) -eq $LocalHash)
-}
-
-function Get-PowerShellPath {
-    $systemRoot = [Environment]::GetEnvironmentVariable('SystemRoot')
-    if ([string]::IsNullOrWhiteSpace($systemRoot)) { throw 'powershell-not-found' }
-    $path = [IO.Path]::Combine($systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'powershell-not-found' }
+    if ($path -notmatch '\A[A-Za-z]:[\\/]' -or $path -match '[;"\r\n]') { throw 'tool-invalid' }
+    $path = [IO.Path]::GetFullPath($path)
+    if (-not [IO.File]::Exists($path) -or [IO.Path]::GetFileName($path) -ne $Name -or
+        $path.StartsWith($Checkout + '\', [StringComparison]::OrdinalIgnoreCase)) { throw 'tool-invalid' }
+    $component = $path
+    while ($component) {
+        if ([IO.File]::GetAttributes($component) -band [IO.FileAttributes]::ReparsePoint) { throw 'tool-invalid' }
+        $component = [IO.Path]::GetDirectoryName($component)
+    }
     return $path
 }
 
-function Get-WatcherArguments {
-    param([string]$WatcherPath)
-    return ($script:TaskArguments -f $WatcherPath)
-}
-
-function Get-BareAccountName {
-    param([string]$Name)
-    if ([string]::IsNullOrWhiteSpace($Name)) { return '' }
-    $parts = $Name.Split('\')
-    return $parts[$parts.Length - 1].ToLowerInvariant()
-}
-
-function Test-TaskOwnership {
-    param($Task, [string]$ExpectedExecute, [string]$ExpectedArguments, [string]$ExpectedUserId)
-    if ($null -eq $Task) { return 'absent' }
-    $actions = @($Task.Actions)
-    if ($actions.Count -ne 1) { return 'conflict' }
-    $action = $actions[0]
-    if ([string]::IsNullOrWhiteSpace([string]$action.Execute)) { return 'conflict' }
-    if (-not ([string]$action.Execute).Equals($ExpectedExecute, [StringComparison]::OrdinalIgnoreCase)) { return 'conflict' }
-    if (-not ([string]$action.Arguments).Trim().Equals($ExpectedArguments.Trim(), [StringComparison]::OrdinalIgnoreCase)) { return 'conflict' }
-    $principal = $Task.Principal
-    if ($null -eq $principal) { return 'conflict' }
-    if ([string]$principal.LogonType -ne 'Interactive') { return 'conflict' }
-    if ([string]$principal.RunLevel -ne 'Limited') { return 'conflict' }
-    if ((Get-BareAccountName ([string]$principal.UserId)) -ne (Get-BareAccountName $ExpectedUserId)) { return 'conflict' }
-    return 'match'
-}
-
-function Get-ExistingTask {
-    param([string]$TaskName)
-    # Enumerating avoids the locale-dependent "not found" error text of -TaskName: a missing task is
-    # indistinguishable from an unreadable store, and that difference decides whether we may
-    # register over an existing task. An unreadable store therefore fails the installer.
-    try { $tasks = @(Get-ScheduledTask -ErrorAction Stop) }
-    catch { throw 'scheduled-tasks-unavailable' }
-    foreach ($task in $tasks) {
-        if ([string]$task.TaskName -eq $TaskName) { return $task }
-    }
-    return $null
-}
-
-function Invoke-Install {
-    param([string]$GhPath, [bool]$WhatIf)
-    $checkoutRoot = Split-Path -Parent $PSScriptRoot
-    $watcherSource = [IO.Path]::Combine($PSScriptRoot, 'maintenance-watch.ps1')
-    if (-not (Test-Path -LiteralPath $watcherSource -PathType Leaf)) { throw 'watcher-source-missing' }
-    $repository = Get-RepositorySlug -CheckoutRoot $checkoutRoot
-    $gh = Resolve-ToolPath -Explicit $GhPath -Name 'gh'
-    $root = Get-WatchRoot
-    $watcherPath = [IO.Path]::Combine($root, $script:WatcherName)
-    $configPath = [IO.Path]::Combine($root, 'config.json')
-    $powershellPath = Get-PowerShellPath
-    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    if ([string]::IsNullOrWhiteSpace($currentUser)) { throw 'user-unavailable' }
-
-    $bun = $null
-    try { $bun = Resolve-ToolPath -Explicit '' -Name 'bun' } catch { $bun = '' }
-
-    $auth = Invoke-External -Gh $gh -GhArguments @('auth', 'status')
+function Assert-Keyring([string]$Gh, [string]$Checkout) {
+    # gh --json can report failure with exit 0. Project only these fields inside gh, never a token.
+    $query = '{accounts:(.hosts["github.com"] | map({active,state,tokenSource,login}))}'
+    $command = 'auth status --hostname github.com --active --no-refresh --json hosts --jq "' + $query.Replace('"', '\"') + '"'
+    $auth = Invoke-SetupCommand $Gh $command $Checkout
     if ($auth.Code -ne 0) { throw 'gh-auth-failed' }
-
-    $localHash = Get-FileTextHash $watcherSource
-    if (-not (Test-AcceptedMain -Gh $gh -Repository $repository -LocalHash $localHash)) { throw 'main-not-accepted' }
-
-    $arguments = Get-WatcherArguments -WatcherPath $watcherPath
-    $existing = Get-ExistingTask -TaskName $script:TaskName
-    $ownership = Test-TaskOwnership -Task $existing -ExpectedExecute $powershellPath -ExpectedArguments $arguments -ExpectedUserId $currentUser
-    if ($ownership -eq 'conflict') { throw 'scheduled-task-ownership-conflict' }
-
-    $plan = @{
-        taskName = $script:TaskName
-        root = $root
-        watcher = $watcherPath
-        config = $configPath
-        repository = $repository
-        gh = $gh
-        bun = $bun
-        powershell = $powershellPath
-        user = $currentUser
-        arguments = $arguments
-        ownership = $ownership
-        watcherSha256 = $localHash
-    }
-
-    if ($WhatIf) {
-        Write-InstallerResult -Decision 'install-plan' -Fields $plan
-        return
-    }
-
-    if ($PSCmdlet.ShouldProcess($script:TaskName, 'Install maintenance watcher task')) {
-        if (-not (Test-Path -LiteralPath $root -PathType Container)) { New-Item -ItemType Directory -Path $root -Force | Out-Null }
-        Copy-Item -LiteralPath $watcherSource -Destination $watcherPath -Force
-        if ((Get-FileTextHash $watcherPath) -ne $localHash) { throw 'watcher-copy-mismatch' }
-
-        $config = [ordered]@{
-            schemaVersion = 1
-            repository = $repository
-            branch = $script:Branch
-            workflow = $script:Workflow
-            registry = $script:Registry
-            gh = $gh
-        }
-        $encoding = New-Object System.Text.UTF8Encoding($false)
-        [IO.File]::WriteAllText($configPath, ((ConvertTo-Json -InputObject $config -Depth 4) + [Environment]::NewLine), $encoding)
-
-        $selfTest = Invoke-External -Gh $powershellPath -GhArguments @('-NoProfile', '-NonInteractive', '-File', $watcherPath, '-Status')
-        if ($selfTest.Code -ne 0) {
-            # A blocked local script is a prerequisite of this machine, not something to bypass with
-            # a global ExecutionPolicy change; name it precisely and stop.
-            if ($selfTest.Stderr -match 'execution policy|ExecutionPolicy|UnauthorizedAccess') { throw 'execution-policy-blocked' }
-            throw 'watcher-runtime-unavailable'
-        }
-        if (-not $selfTest.Stdout.Contains('"config":true')) { throw 'watcher-config-unreadable' }
-        if (-not $selfTest.Stdout.Contains('"watcher":true')) { throw 'watcher-runtime-unavailable' }
-
-        $action = New-ScheduledTaskAction -Execute $powershellPath -Argument $arguments
-        $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 10)
-        $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 10) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun:$false
-        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
-        Register-ScheduledTask -TaskName $script:TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
-
-        $registered = Get-ExistingTask -TaskName $script:TaskName
-        if ($null -eq $registered) { throw 'task-registration-failed' }
-        $verified = Test-TaskOwnership -Task $registered -ExpectedExecute $powershellPath -ExpectedArguments $arguments -ExpectedUserId $currentUser
-        if ($verified -ne 'match') { throw 'task-registration-failed' }
-
-        $plan['taskState'] = [string]$registered.State
-        Write-InstallerResult -Decision 'installed' -Fields $plan
-        return
-    }
-}
-
-function Invoke-Uninstall {
-    param([bool]$WhatIf)
-    $root = Get-WatchRoot
-    $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $watcherPath = [IO.Path]::Combine($root, $script:WatcherName)
-    $powershellPath = Get-PowerShellPath
-    $existing = Get-ExistingTask -TaskName $script:TaskName
-    if ($null -eq $existing) {
-        Write-InstallerResult -Decision 'not-installed' -Fields @{ taskName = $script:TaskName; root = $root }
-        return
-    }
-    $arguments = Get-WatcherArguments -WatcherPath $watcherPath
-    $ownership = Test-TaskOwnership -Task $existing -ExpectedExecute $powershellPath -ExpectedArguments $arguments -ExpectedUserId $currentUser
-    if ($ownership -ne 'match') { throw 'scheduled-task-ownership-conflict' }
-    if ($WhatIf) {
-        Write-InstallerResult -Decision 'uninstall-plan' -Fields @{ taskName = $script:TaskName; root = $root; ownership = $ownership }
-        return
-    }
-    if ($PSCmdlet.ShouldProcess($script:TaskName, 'Uninstall maintenance watcher task')) {
-        Unregister-ScheduledTask -TaskName $script:TaskName -Confirm:$false
-        if ($null -ne (Get-ExistingTask -TaskName $script:TaskName)) { throw 'task-uninstall-failed' }
-        Write-InstallerResult -Decision 'uninstalled' -Fields @{ taskName = $script:TaskName; root = $root; retained = @('watch.ps1', 'config.json', 'state.json', 'watch.log') }
-    }
-}
-
-function Invoke-Main {
-    $whatIf = [bool]$WhatIfPreference
     try {
-        if ($Uninstall) { Invoke-Uninstall -WhatIf $whatIf }
-        else { Invoke-Install -GhPath $GhPath -WhatIf $whatIf }
-        exit 0
+        $accounts = (ConvertFrom-Json -InputObject $auth.Stdout).accounts
+        if ($accounts -isnot [array] -or $accounts.Count -ne 1) { throw 'ambiguous' }
+        $account = $accounts[0]
+        if ($account.active -isnot [bool] -or -not $account.active -or $account.state -isnot [string] -or $account.state -cne 'success' -or
+            $account.tokenSource -isnot [string] -or $account.tokenSource -cne 'keyring' -or
+            $account.login -isnot [string] -or $account.login -cne 'narimanisakhanov-creator') { throw 'untrusted' }
+    } catch { throw 'gh-auth-failed' }
+}
+
+function Get-AcceptedMain([string]$Gh, [string]$Checkout) {
+    $result = Invoke-SetupCommand $Gh ('api --hostname github.com repos/' + $script:Repository + '/git/ref/heads/main --jq .object.sha') $Checkout
+    if ($result.Code -ne 0 -or $result.Stdout -cnotmatch '\A[0-9a-f]{40}\z') { throw 'main-not-accepted' }
+    return $result.Stdout
+}
+
+function Read-LocalGit([string]$Git, [string]$Checkout, [string]$Arguments) {
+    $prefix = '--no-replace-objects -c core.autocrlf=false -c core.fsmonitor=false -c core.hooksPath=NUL '
+    $result = Invoke-SetupCommand $Git ($prefix + $Arguments) $Checkout
+    if ($result.Code -ne 0) { throw 'main-not-accepted' }
+    return $result.Stdout
+}
+
+function Get-SourceManifest([string]$Git, [string]$Checkout, [string]$Accepted) {
+    $top = Read-LocalGit $Git $Checkout 'rev-parse --show-toplevel'
+    if ([IO.Path]::GetFullPath($top) -ne $Checkout -or
+        (Read-LocalGit $Git $Checkout 'symbolic-ref --short HEAD') -cne 'main' -or
+        (Read-LocalGit $Git $Checkout 'rev-parse --verify HEAD') -cne $Accepted -or
+        (Read-LocalGit $Git $Checkout 'status --porcelain=v1 --untracked-files=normal --ignore-submodules=all')) { throw 'main-not-accepted' }
+    $inputs = 'scripts src docs/glossary.md package.json maintenance.config.json tsconfig.json bun.lock test/fixtures/host-snapshots/supported-hosts.json'
+    $tree = Read-LocalGit $Git $Checkout ('ls-tree -r ' + $Accepted + ' -- ' + $inputs)
+    $files = [ordered]@{}
+    $blob = [Security.Cryptography.SHA1]::Create()
+    $digest = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($line in ($tree -split '\r?\n')) {
+            if ($line -cnotmatch '\A100(?:644|755) blob ([a-f0-9]{40})\t([a-zA-Z0-9_-][a-zA-Z0-9._/-]*)\z') { throw 'main-not-accepted' }
+            $oid = $Matches[1]
+            $name = $Matches[2]
+            if ($name -match '(^|/)\.|//|\./|/$' -or $files.Contains($name)) { throw 'main-not-accepted' }
+            $path = [IO.Path]::Combine($Checkout, $name)
+            if (-not [IO.File]::Exists($path)) { throw 'main-not-accepted' }
+            # Compare exact worktree bytes to the accepted Git blob, even for assume-unchanged,
+            # skip-worktree and CRLF conversion. Never archive ignored files or follow Git filters.
+            $component = $path
+            while ($component -and $component -ne $Checkout) {
+                if ([IO.File]::GetAttributes($component) -band [IO.FileAttributes]::ReparsePoint) { throw 'main-not-accepted' }
+                $component = [IO.Path]::GetDirectoryName($component)
+            }
+            $bytes = [IO.File]::ReadAllBytes($path)
+            $header = [Text.Encoding]::ASCII.GetBytes('blob ' + $bytes.Length + [char]0)
+            $blob.Initialize()
+            [void]$blob.TransformBlock($header, 0, $header.Length, $header, 0)
+            [void]$blob.TransformBlock($bytes, 0, $bytes.Length, $bytes, 0)
+            [void]$blob.TransformFinalBlock([byte[]]::new(0), 0, 0)
+            if ([BitConverter]::ToString($blob.Hash).Replace('-', '') -ne $oid) { throw 'main-not-accepted' }
+            $files[$name] = [BitConverter]::ToString($digest.ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()
+        }
+    } finally { $blob.Dispose(); $digest.Dispose() }
+    foreach ($required in 'scripts/maintenance-watch.ps1', 'scripts/install-maintenance-watch.ps1', 'scripts/maintenance-local.ts',
+        'package.json', 'maintenance.config.json', 'docs/glossary.md', 'bun.lock', 'tsconfig.json', 'test/fixtures/host-snapshots/supported-hosts.json') {
+        if (-not $files.Contains($required)) { throw 'main-not-accepted' }
     }
-    catch {
-        $code = Get-InstallerCode $_
-        Write-InstallerResult -Decision $code -Fields @{ taskName = $script:TaskName }
+    return $files
+}
+
+function New-TrustedSnapshot([string]$Checkout, [string]$Root, $Config, [string]$ConfigText, [string]$Id) {
+    $dir = [IO.Path]::Combine($Root, 'trusted', $Id)
+    $parent = [IO.Path]::GetDirectoryName($dir)
+    while ($parent -and -not [IO.Directory]::Exists($parent)) { $parent = [IO.Path]::GetDirectoryName($parent) }
+    Assert-PlainPath $parent
+    if ([IO.Directory]::Exists($dir)) { throw 'snapshot-exists' }
+    $snapshot = [IO.Path]::Combine($dir, 'snapshot')
+    [void][IO.Directory]::CreateDirectory($snapshot)
+    Assert-PlainPath $snapshot
+    foreach ($name in $Config.files.Keys) {
+        $target = [IO.Path]::Combine($snapshot, $name)
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+        [IO.File]::Copy([IO.Path]::Combine($Checkout, $name), $target, $false)
+    }
+    [IO.File]::WriteAllText([IO.Path]::Combine($dir, 'config.json'), $ConfigText, [Text.UTF8Encoding]::new($false))
+}
+
+# Removal must not load a script from the checkout or a prior installation. Only a pin
+# sealed for this account and runtime can be removed or replaced, never a foreign file.
+function Get-InstallerOrcaId([string]$Root) {
+    $path = [IO.Path]::Combine($Root, 'orca.pin')
+    if ([IO.Directory]::Exists($path)) { throw 'orca-pin-invalid' }
+    if (-not [IO.File]::Exists($path)) { return }
+    try {
+        $component = $path
+        while ($component) {
+            if ([IO.File]::GetAttributes($component) -band [IO.FileAttributes]::ReparsePoint) { throw 'link' }
+            $component = [IO.Path]::GetDirectoryName($component)
+        }
+        if ([IO.FileInfo]::new($path).Length -gt 4096) { throw 'size' }
+        Add-Type -AssemblyName System.Security
+        $entropy = [Text.Encoding]::UTF8.GetBytes($Root.ToUpperInvariant())
+        $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($path), $entropy, 'CurrentUser')
+        $id = [Text.Encoding]::ASCII.GetString($bytes)
+        if ($id -cnotmatch '\A[0-9a-f]{64}\z') { throw 'id' }
+        return $id
+    } catch { throw 'orca-pin-invalid' }
+}
+
+function Set-InstallerOrcaId([string]$Root, [string]$Id, [string]$Previous) {
+    Add-Type -AssemblyName System.Security
+    $entropy = [Text.Encoding]::UTF8.GetBytes($Root.ToUpperInvariant())
+    $bytes = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::ASCII.GetBytes($Id), $entropy, 'CurrentUser')
+    $path = [IO.Path]::Combine($Root, 'orca.pin')
+    $temporary = $path + '.' + [Guid]::NewGuid().ToString('N')
+    $stream = [IO.File]::Open($temporary, 'CreateNew', 'Write', 'None')
+    try {
+        try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        if ($Previous) {
+            if ((Get-InstallerOrcaId $Root) -cne $Previous) { throw 'orca-pin-invalid' }
+            [IO.File]::Replace($temporary, $path, [NullString]::Value)
+        } else { [IO.File]::Move($temporary, $path) }
+    } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
+}
+
+function Invoke-Installer {
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param([switch]$Uninstall, [switch]$Orca, [string]$InstallationId, [string]$GitPath, [string]$GhPath, [string]$BunPath, [string]$NpmPath, [string]$GitleaksPath)
+    $locks = [Collections.Generic.Stack[Threading.Mutex]]::new()
+    try {
+        $caller = $PSCmdlet
+        $planning = [bool]$WhatIfPreference
+        $forOrca = [bool]$Orca # Dot-sourcing the verified launcher binds its own parameters.
+        $requestedId = $InstallationId
+        if ($requestedId -and (-not $forOrca -or $Uninstall -or $requestedId -cnotmatch '\A[a-f0-9]{32}\z')) { throw 'orca-id-invalid' }
+        $checkout = [IO.Path]::GetDirectoryName($PSScriptRoot)
+        $watcherSource = [IO.Path]::Combine($PSScriptRoot, 'maintenance-watch.ps1')
+        if (-not $Uninstall) {
+            if ([IO.File]::GetAttributes($checkout) -band [IO.FileAttributes]::ReparsePoint) { throw 'path-invalid' }
+            $git = Resolve-SetupTool $checkout 'git.exe' $GitPath
+            $gh = Resolve-SetupTool $checkout 'gh.exe' $GhPath
+            Assert-Keyring $gh $checkout
+            $accepted = Get-AcceptedMain $gh $checkout
+            $files = Get-SourceManifest $git $checkout $accepted
+        }
+        $local = $env:LOCALAPPDATA
+        if ($local -notmatch '\A[A-Za-z]:\\' -or $local -match '[%;"\r\n]' -or [IO.Path]::GetFullPath($local) -ne $local) { throw 'localappdata-unavailable' }
+        $root = [IO.Path]::Combine($local, 'omp-settings-ru', 'maintenance')
+        $power = [IO.Path]::Combine([Environment]::SystemDirectory, 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+        if (-not [IO.File]::Exists($power)) { throw 'powershell-not-found' }
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        if ($identity.IsSystem -or $identity.IsAnonymous -or -not $identity.Name) { throw 'user-unavailable' }
+        $existing = Get-InstallerTask
+        $previousPin = Get-InstallerOrcaId $root
+        if ($requestedId -and $previousPin) { throw 'orca-id-reused' }
+        if (-not $Uninstall -and (($forOrca -and $existing) -or (-not $forOrca -and $previousPin))) { throw 'scheduler-conflict' }
+        $ownership = if ($forOrca) { if ($previousPin) { 'orca' } else { 'absent' } }
+                     else { Get-InstallerOwnership $existing $root $power $identity }
+        if ($ownership -eq 'conflict') { throw 'scheduled-task-ownership-conflict' }
+        $target = if ($forOrca) { [IO.Path]::Combine($root, 'orca.pin') } else { $script:TaskName }
+        $plan = [ordered]@{ taskName = $target; root = $root; ownership = $ownership; user = $identity.Name }
+        if ($Uninstall) {
+            if ($ownership -eq 'absent') { $plan.decision = 'not-installed' }
+            elseif ($forOrca) { $plan.decision = 'orca-uninstall-plan' }
+            else { $plan.decision = 'uninstall-plan' }
+        } else {
+            # Recheck the accepted bytes on a write/delete-denying handle held through loading.
+            # Removal uses only this installer's ownership checks and never opens watch code.
+            $component = $watcherSource
+            while ($component) {
+                if ([IO.File]::GetAttributes($component) -band [IO.FileAttributes]::ReparsePoint) { throw 'path-invalid' }
+                $component = [IO.Path]::GetDirectoryName($component)
+            }
+            $handle = [IO.File]::OpenRead($watcherSource)
+            try {
+                if ((Get-FileHash -InputStream $handle -Algorithm SHA256).Hash -ne $files['scripts/maintenance-watch.ps1']) { throw 'main-not-accepted' }
+                . $watcherSource
+            } finally { $handle.Dispose() }
+            Assert-PlainPath $checkout
+            if ($root.StartsWith($checkout + '\', [StringComparison]::OrdinalIgnoreCase) -or
+                $checkout.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or $root -eq $checkout) { throw 'path-invalid' }
+            $tools = [ordered]@{}
+            $overrides = @{ git = $git; gh = $gh; bun = $BunPath; npm = $NpmPath; gitleaks = $GitleaksPath }
+            foreach ($name in $script:ToolFiles.Keys) {
+                if ($name -eq 'node') { $overrides.node = [IO.Path]::Combine([IO.Path]::GetDirectoryName($tools.npm.path), 'node.exe') }
+                if ($name -eq 'npmCli') { $overrides.npmCli = [IO.Path]::Combine([IO.Path]::GetDirectoryName($tools.npm.path), 'node_modules\npm\bin\npm-cli.js') }
+                $path = Resolve-SetupTool $checkout $script:ToolFiles[$name] $overrides[$name]
+                $tools[$name] = [ordered]@{ path = $path; sha256 = Get-FileDigest $path }
+            }
+            $instance = if ($requestedId) { $requestedId } else { [Guid]::NewGuid().ToString('N') }
+            $config = [ordered]@{ schemaVersion = 2; repository = $script:Repository; branch = 'main'; acceptedSha = $accepted;
+                installationId = $instance; tools = $tools; files = $files }
+            if ($forOrca) { $plan.installationId = $instance }
+            [void](Get-ToolEnvironment $config)
+            $text = ConvertTo-Json -InputObject $config -Depth 5 -Compress
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $id = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))).Replace('-', '').ToLowerInvariant() }
+            finally { $sha.Dispose() }
+            $watcherHash = $files['scripts/maintenance-watch.ps1']
+            if ($forOrca) { $plan.decision = 'orca-install-plan' }
+            else {
+                $description = 'omp-settings-ru:local:' + $id + ':' + $watcherHash
+                $arguments = Get-TaskArguments $root $id $watcherHash
+                $plan.decision = 'install-plan'
+            }
+            $plan.repository = $script:Repository
+            $plan.acceptedSha = $accepted
+            $plan.configPath = [IO.Path]::Combine($root, 'trusted', $id, 'config.json')
+            $plan.watcherPath = [IO.Path]::Combine($root, 'trusted', $id, 'snapshot\scripts\maintenance-watch.ps1')
+        }
+        if ($planning -or $plan.decision -eq 'not-installed' -or -not $caller.ShouldProcess($target, $plan.decision)) {
+            ConvertTo-Json -InputObject $plan -Compress
+            exit 0
+        }
+
+        foreach ($name in @((Get-SwitchMutex $root -CrossSession), (Get-SwitchMutex $root))) {
+            $mutex = [Threading.Mutex]::new($false, $name)
+            try { $locked = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $locked = $true }
+            if (-not $locked) { $mutex.Dispose(); throw 'watch-busy' }
+            $locks.Push($mutex)
+        }
+        if (-not $Uninstall) {
+            # Never reactivate an old command pair, even after the pointer has been removed.
+            if ($requestedId) {
+                $trusted = [IO.Path]::Combine($root, 'trusted')
+                if ([IO.Directory]::Exists($trusted)) {
+                    Assert-PlainPath $trusted
+                    foreach ($dir in [IO.Directory]::EnumerateDirectories($trusted)) {
+                        $old = [IO.Path]::Combine($dir, 'config.json')
+                        if (-not [IO.File]::Exists($old)) { continue }
+                        Assert-PlainPath $old
+                        if ((ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($old))).installationId -ceq $requestedId) { throw 'orca-id-reused' }
+                    }
+                }
+            }
+            New-TrustedSnapshot $checkout $root $config $text $id
+            if ($forOrca) { $binding = Get-SnapshotBinding $root $id $watcherHash }
+            else {
+                $action = New-ScheduledTaskAction -Execute $power -Argument $arguments
+                $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
+                $trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).AddMinutes(1)) -RepetitionInterval (New-TimeSpan -Minutes 10)
+                $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 3) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -WakeToRun:$false
+                $candidate = [pscustomobject]@{ TaskName = $script:TaskName; TaskPath = '\'; Description = $description; Actions = @($action); Principal = $principal }
+                $binding = Get-WatchBinding $root $candidate
+            }
+            [void](Get-ToolEnvironment $binding.Config)
+            $probeHandle = [IO.File]::OpenRead($binding.WatcherPath)
+            try {
+                if ((Get-FileHash -InputStream $probeHandle -Algorithm SHA256).Hash -ne $watcherHash) { throw 'snapshot-invalid' }
+                $probe = Invoke-SetupCommand $power ('-NoProfile -NonInteractive -File "' + $binding.WatcherPath + '" -Status') $binding.Snapshot
+                if ($probe.Code -ne 0 -or (ConvertFrom-Json -InputObject $probe.Stdout).root -ne $root) { throw 'watcher-runtime-unavailable' }
+            } finally { $probeHandle.Dispose() }
+            if ((Get-AcceptedMain $gh $checkout) -cne $accepted) { throw 'main-not-accepted' }
+        }
+        # A long setup or a confirmation prompt must not confer ownership over a different task.
+        $current = Get-InstallerTask
+        if ((Get-InstallerOrcaId $root) -cne $previousPin) { throw 'orca-pin-invalid' }
+        if ($forOrca) {
+            if ($Uninstall) {
+                [IO.File]::Delete($target)
+                if ([IO.File]::Exists($target)) { throw 'orca-pin-invalid' }
+                $plan.decision = 'orca-uninstalled'
+            } else {
+                if ($current) { throw 'scheduler-conflict' }
+                Set-InstallerOrcaId $root $id $previousPin
+                if ((Get-InstallerOrcaId $root) -cne $id) { throw 'orca-pin-invalid' }
+                $plan.decision = 'orca-installed'
+            }
+            ConvertTo-Json -InputObject $plan -Compress
+            exit 0
+        }
+        if ((Get-InstallerOwnership $current $root $power $identity) -ne $ownership -or ($current -and $current.Description -cne $existing.Description)) {
+            throw 'scheduled-task-ownership-conflict'
+        }
+        if ($current -and $current.State -in 'Running', 'Queued') { throw 'watch-busy' }
+        if ($Uninstall) {
+            Unregister-ScheduledTask -TaskPath '\' -TaskName $script:TaskName -Confirm:$false
+            if ($null -ne (Get-InstallerTask)) { throw 'task-uninstall-failed' }
+            $plan.decision = 'uninstalled'
+        } else {
+            Register-ScheduledTask -TaskPath '\' -TaskName $script:TaskName -Description $description -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force:($ownership -ne 'absent') | Out-Null
+            $registered = Get-InstallerTask
+            if ((Get-InstallerOwnership $registered $root $power $identity) -ne 'match' -or $registered.Description -cne $description) { throw 'task-registration-failed' }
+            $plan.decision = 'installed'
+            $plan.taskState = [string]$registered.State
+        }
+        ConvertTo-Json -InputObject $plan -Compress
+        exit 0
+    } catch {
+        $code = $_.Exception.Message
+        if ($code -cnotin @('main-not-accepted','gh-auth-failed','tool-not-found','tool-invalid','tool-shadowed','path-invalid','scheduler-conflict','orca-pin-invalid','orca-id-reused','orca-id-invalid',
+            'user-unavailable','powershell-not-found','setup-command-timeout','setup-command-failed','watcher-runtime-unavailable',
+            'watch-busy','scheduled-tasks-unavailable','scheduled-task-ownership-conflict','task-registration-failed',
+            'task-uninstall-failed','snapshot-exists','snapshot-invalid','watch-config-invalid','localappdata-unavailable')) { $code = 'installer-failed' }
+        ConvertTo-Json -InputObject @{ decision = $code } -Compress
         exit 1
+    } finally {
+        while ($locks.Count) { $mutex = $locks.Pop(); $mutex.ReleaseMutex(); $mutex.Dispose() }
     }
 }
 
-# Dot-sourcing exposes the decision helpers without installing anything.
-if ($MyInvocation.InvocationName -ne '.') { Invoke-Main }
+if ($MyInvocation.InvocationName -ne '.') { Invoke-Installer @PSBoundParameters }

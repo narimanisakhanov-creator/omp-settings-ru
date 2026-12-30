@@ -5,7 +5,6 @@
 <p align="center">Ищи настройки Oh My Pi по-русски и читай описания прямо в <code>/settings</code>.</p>
 <p align="center">
 <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest"><img src="https://img.shields.io/github/v/release/narimanisakhanov-creator/omp-settings-ru?label=release&color=bd3a80" alt="Release"></a>
-<a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml"><img src="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml/badge.svg?branch=main" alt="CI"></a>
 <!-- omp-badges:start -->
 <img src="https://img.shields.io/badge/OMP-19.8.14--19.8.16-8a2be2" alt="OMP 19.8.14, 19.8.15, 19.8.16">
 <!-- omp-badges:end -->
@@ -72,7 +71,7 @@ omp plugin install omp-settings-ru@omp-settings-ru
 | 19.8.16 | 550/550 | 550/550 | 550/550 |
 
 Для установленной версии сверяйтесь с [выпуском](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest). Вне таблицы полное покрытие не гарантируется.
-[Манифест](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/test/fixtures/host-snapshots/supported-hosts.json) · [Проверки CI](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/.github/workflows/check.yml) · [Как проверяется панель](CONTRIBUTING.md#матрица-и-peer-диапазон)
+[Манифест](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/test/fixtures/host-snapshots/supported-hosts.json) · [Проверки выпуска](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/docs/maintenance.md#выпуск) · [Как проверяется панель](CONTRIBUTING.md#матрица-и-peer-диапазон)
 <!-- omp-supported:end -->
 
 ## Обновление

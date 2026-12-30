@@ -6,10 +6,9 @@ import type { BaselineSnapshot } from "../../src/report";
 import { asRecord, parseStrictJSON } from "./json";
 import { parseCatalogJSON, CATALOG_PATH } from "./catalog";
 import { SNAPSHOT_PLATFORMS, SUPPORTED_HOSTS, snapshotPath, supportWindow, evidenceHosts, validateSupportedHostsManifest } from "./paths";
-import { compareVersions } from "./policy";
+import { compareVersions, secretFreeEnvironment } from "./policy";
 import { candidatePaths, git, validateBundle, validateCandidateTree, writeBundleManifest, type Candidate } from "./actions-bundle";
 import { verifyReleaseDocuments } from "./release-documents";
-import { secretFreeEnvironment } from "./actions-github";
 import { approvedDelta, dispose, exportHostSnapshot, hostAliasOf, lockVerdict, prepareToolRoot } from "./measurement-environment";
 import { catalogEntries, catalogDelta, identitiesOf, markerPairsOf, translationIdentitiesOf, validateSemantic, type SemanticEvidence } from "./semantic";
 import { snapshotValue } from "./snapshots";
@@ -27,7 +26,7 @@ async function runTrustedCommand(cwd: string, args: readonly string[], timeout: 
   try {
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     if (code !== 0) {
-      if (!reportTail) throw new Error("trusted-command-failed");
+      if (!reportTail || process.env.OMP_LOCAL_ACCEPTED_SHA) throw new Error("trusted-command-failed");
       // A failure must be diagnosable. The raw tail goes to the job log, and a charset-safe form
       // rides in the error so the bounded outcome artifact keeps a usable reason instead of a bare
       // command name.
@@ -70,9 +69,15 @@ export async function applyCandidateData(root: string, worktree: string, candida
 type PreparationStage = "preflight" | "output" | "worktree" | "install" | "upgrade" | "manifest" | "export" | "snapshot" | "input" | "save" | "cleanup";
 const PREPARATION_SYSTEM_CODES: Readonly<Record<string, true>> = { ENOENT: true, EACCES: true, EPERM: true, EISDIR: true, ENOTDIR: true, EEXIST: true, ENOSPC: true, EMFILE: true, ENAMETOOLONG: true, EIO: true, ERR_INVALID_ARG_TYPE: true, ERR_OUT_OF_RANGE: true };
 const PREPARATION_PREFLIGHT_CODES: Readonly<Record<string, true>> = { "prepare-write-secret-forbidden": true, "prepare-version-or-base-invalid": true, "trusted-main-workflow-required": true, "trusted-code-not-accepted-main": true, "accepted-base-unavailable": true, "policy-unavailable": true, "model-secret-forbidden-in-nontranslation-command": true };
+class RetainedSourceDrift extends Error {
+  constructor(version: string, platform: string) {
+    super(`retained-source-drift:${version}-${platform}`);
+  }
+}
 export class PreparationError extends Error {
   constructor(stage: PreparationStage, error: unknown) {
     const detail = stage === "preflight" && error instanceof Error && Object.hasOwn(PREPARATION_PREFLIGHT_CODES, error.message) ? error.message
+      : stage === "snapshot" && error instanceof RetainedSourceDrift ? error.message
       : error instanceof Error && "code" in error && typeof error.code === "string" && Object.hasOwn(PREPARATION_SYSTEM_CODES, error.code)
         ? error.code : error instanceof SyntaxError ? "SyntaxError" : error instanceof TypeError ? "TypeError" : error instanceof RangeError ? "RangeError" : error instanceof Error ? "Error" : "unclassified";
     super(`prepare-failed:${stage}:${detail}`, { cause: error });
@@ -101,25 +106,37 @@ export async function prepareCandidate(checkout: string, output: string, candida
     manifest.version = candidate.releaseVersion;
     await Bun.write(join(worktree, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
     const snapshots: BaselineSnapshot[] = [];
-    const supported = validateSupportedHostsManifest(parseStrictJSON(await Bun.file(join(worktree, SUPPORTED_HOSTS)).text())) as SupportedHosts;
+    const supported = validateSupportedHostsManifest(parseStrictJSON(git(checkout, ["show", `${candidate.baseSha}:${SUPPORTED_HOSTS}`])));
     if (supported.versions.some(row => row.version === candidate.upstreamVersion || row.package === hostAliasOf(candidate.upstreamVersion)) || (supported.historical ?? []).some(row => row.version === candidate.upstreamVersion || row.package === hostAliasOf(candidate.upstreamVersion))) throw new Error("candidate-already-supported-or-alias-conflict");
     const target = supportWindow([...supported.versions.map(row => row.version), candidate.upstreamVersion]);
     if (!target.includes(candidate.upstreamVersion)) throw new Error("candidate-support-window-invalid");
-    for (const platform of platforms) {
-      const snapshotOutput = join(worktree, ".registry-snapshot.json");
-      stage = "export";
-      diagnostic("registry-export", { platform, result: "start" });
-      await runTrustedCommand(worktree, ["bun", "scripts/matrix-registry-worker.ts", hostAliasOf(candidate.upstreamVersion), candidate.upstreamVersion, platform, snapshotOutput], policy.deadlinesMs.verification, undefined, false);
-      diagnostic("registry-export", { platform, result: "success" });
-      stage = "snapshot";
-      const snapshot = snapshotValue(parseStrictJSON(await Bun.file(snapshotOutput).text()), candidate.upstreamVersion, platform);
-      await rm(snapshotOutput);
-      const bytes = JSON.stringify(snapshot, null, 2) + "\n";
-      await Bun.write(join(worktree, snapshotPath(candidate.upstreamVersion, platform)), bytes);
+    // A pinned registry can change with the date. Never pay to translate stale retained inputs.
+    const snapshotOutput = join(worktree, ".registry-snapshot.json");
+    for (const version of target) {
+      const retained = supported.versions.find(row => row.version === version);
+      for (const platform of platforms) {
+        stage = "export";
+        diagnostic("registry-export", { version, platform, result: "start" });
+        await runTrustedCommand(worktree, ["bun", "scripts/matrix-registry-worker.ts", hostAliasOf(version), version, platform, snapshotOutput], policy.deadlinesMs.verification, undefined, false);
+        stage = "snapshot";
+        const snapshot = snapshotValue(parseStrictJSON(await Bun.file(snapshotOutput).text()), version, platform);
+        await rm(snapshotOutput);
+        const path = snapshotPath(version, platform);
+        if (retained) {
+          const bytes = await Bun.file(join(checkout, path)).bytes();
+          if (createHash("sha256").update(bytes).digest("hex") !== retained.baselines?.[platform]) throw new Error("retained-baseline-hash-mismatch");
+          const accepted = snapshotValue(parseStrictJSON(new TextDecoder().decode(bytes)), version, platform);
+          if (!Bun.deepEquals(snapshot, accepted)) throw new RetainedSourceDrift(version, platform);
+          snapshots.push(accepted);
+        } else {
+          await Bun.write(join(worktree, path), JSON.stringify(snapshot, null, 2) + "\n");
+          snapshots.push(snapshot);
+        }
+        diagnostic("registry-export", { version, platform, result: "success" });
+      }
     }
     stage = "input";
     diagnostic("candidate-prepare", { stage, result: "start" });
-    for (const version of target) for (const platform of platforms) snapshots.push(snapshotValue(parseStrictJSON(await Bun.file(join(worktree, snapshotPath(version, platform))).text()), version, platform));
     await Bun.write(join(output, "input.json"), JSON.stringify({ snapshots }) + "\n");
     stage = "save";
     diagnostic("candidate-prepare", { stage, result: "start" });
@@ -224,7 +241,8 @@ export async function validatePublishedCandidate(checkout: string, root: string,
     if (addedAfter.baselines?.[platform] !== createHash("sha256").update(bytes).digest("hex")) throw new Error("candidate-baseline-hash-mismatch");
   }
   const measurementCheckout = await createCandidateWorktree(checkout, candidate.headSha!);
-  const measurementRoot = join(root, "trusted-measurement");
+  // A killed recovery must never leave node_modules or an unfinished measurement inside the sealed bundle.
+  const measurementRoot = join(dirname(measurementCheckout), "trusted-measurement");
   const prepared = await prepareToolRoot({ checkout: measurementCheckout, baseSha: candidate.baseSha, root: measurementRoot, delta: approved.delta, deadlineMs: policy.deadlinesMs.verification, registry });
   if ("failure" in prepared) { await removeCandidateWorktree(checkout, measurementCheckout); throw new Error(prepared.failure); }
   try {

@@ -18,6 +18,7 @@ export type ModelRequestCode =
   | "model-messages-invalid"
   | "model-timeout"
   | "model-request-failed"
+  | "model-result-unconfirmed"
   | "model-redirect-refused"
   | "model-http"
   | "model-response-empty"
@@ -55,8 +56,13 @@ export class ModelRequestError extends Error {
   }
 }
 
-function configuration(name: ModelConfigName): string {
-  const value = process.env[name];
+interface RequestOptions {
+  readonly config: Readonly<Record<string, string | undefined>>;
+  readonly beforeAttempt: () => Promise<void>;
+}
+
+function configuration(name: ModelConfigName, config: RequestOptions["config"]): string {
+  const value = config[name];
   if (!value) throw new ModelRequestError("model-config-missing", { config: name });
   return value;
 }
@@ -115,15 +121,20 @@ function contentFromResponse(text: string): string {
   return message.content;
 }
 
-export async function requestModelJSON(messages: readonly ModelMessage[]): Promise<ModelJSONResponse> {
+export async function requestModelJSON(messages: readonly ModelMessage[], options?: RequestOptions): Promise<ModelJSONResponse> {
   for (let attempt = 0; ; attempt++) {
+    await options?.beforeAttempt();
     const started = Date.now();
     diagnostic("model-attempt", { result: "start", attempt: attempt + 1 });
     try {
-      const result = await requestModelJSONOnce(messages);
+      const result = await requestModelJSONOnce(messages, options?.config ?? process.env);
       diagnostic("model-attempt", { result: "success", attempt: attempt + 1, elapsedMs: Date.now() - started });
       return result;
     } catch (error) {
+      // A lost local response does not prove that the provider never billed the request.
+      if (options && error instanceof ModelRequestError && (error.code === "model-timeout" || error.code === "model-request-failed")) {
+        throw new ModelRequestError("model-result-unconfirmed");
+      }
       const retry = error instanceof ModelRequestError && attempt < 2 && retryableModelFailure(error);
       diagnostic("model-attempt", { result: "failure", attempt: attempt + 1, elapsedMs: Date.now() - started, code: error instanceof ModelRequestError ? error.code : "unclassified", status: error instanceof ModelRequestError ? error.status : undefined, retry });
       if (!retry) throw error;
@@ -137,10 +148,10 @@ function retryableModelFailure(error: ModelRequestError): boolean {
   return error.code === "model-http" && (error.status === 404 || error.status === 429 || (error.status ?? 0) >= 500);
 }
 
-async function requestModelJSONOnce(messages: readonly ModelMessage[]): Promise<ModelJSONResponse> {
-  const apiKey = configuration("MAINTENANCE_API_KEY");
-  const model = configuration("MAINTENANCE_MODEL");
-  const url = endpoint(configuration("MAINTENANCE_BASE_URL"));
+async function requestModelJSONOnce(messages: readonly ModelMessage[], config: RequestOptions["config"]): Promise<ModelJSONResponse> {
+  const apiKey = configuration("MAINTENANCE_API_KEY", config);
+  const model = configuration("MAINTENANCE_MODEL", config);
+  const url = endpoint(configuration("MAINTENANCE_BASE_URL", config));
   if (!Array.isArray(messages) || messages.length === 0 || messages.some(message =>
     !message || (message.role !== "system" && message.role !== "user") || typeof message.content !== "string")) {
     throw new ModelRequestError("model-messages-invalid");

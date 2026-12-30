@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { requestModelJSON } from "../scripts/maintenance/model";
 
@@ -57,6 +57,34 @@ describe("strict model JSON client", () => {
     } finally { instance.stop(); }
   });
 
+  test("a pause after HTTP 429 stops the transport retry without exporting the local model key", async () => {
+    const seen: (string | null)[] = [];
+    const { instance, url } = await server(request => {
+      seen.push(request.headers.get("authorization"));
+      return new Response(null, {status: 429});
+    });
+    try {
+      configure("http://127.0.0.1:1/v1");
+      const config = { MAINTENANCE_API_KEY: "local-only", MAINTENANCE_MODEL: "local-model", MAINTENANCE_BASE_URL: url };
+      await expect(requestModelJSON(messages, { config, beforeAttempt: async () => {
+        expect(process.env.MAINTENANCE_API_KEY).toBe("secret");
+        if (seen.length) throw Error("maintenance-paused");
+      } })).rejects.toThrow("maintenance-paused");
+      expect(seen).toEqual(["Bearer local-only"]);
+      await expect(requestModelJSON(messages, {config: {}, beforeAttempt: async () => {}})).rejects.toThrow("model-config-missing");
+    } finally { instance.stop(); }
+  });
+
+  test("a dropped local response does not authorize another paid request", async () => {
+    const network = spyOn(globalThis, "fetch").mockRejectedValue(new Error("lost response"));
+    try {
+      await expect(requestModelJSON(messages, {
+        config: { MAINTENANCE_API_KEY: "local-only", MAINTENANCE_MODEL: "local-model", MAINTENANCE_BASE_URL: "http://127.0.0.1:1/v1" },
+        beforeAttempt: async () => {},
+      })).rejects.toThrow("model-result-unconfirmed");
+      expect(network).toHaveBeenCalledTimes(1);
+    } finally { network.mockRestore(); }
+  });
   test("rejects credentials, query/fragment, non-loopback HTTP and duplicate JSON keys", async () => {
     for (const base of ["http://user:pass@127.0.0.1:1/v1", "http://127.0.0.1:1/v1?x=1", "http://127.0.0.1:1/v1#x", "http://example.com/v1"]) {
       process.env.MAINTENANCE_API_KEY = "secret"; process.env.MAINTENANCE_BASE_URL = base; process.env.MAINTENANCE_MODEL = "m";

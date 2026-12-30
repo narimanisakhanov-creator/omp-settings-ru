@@ -1,0 +1,200 @@
+import { expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { GIT_NULL_CONFIG } from "../scripts/maintenance/policy";
+import { join } from "node:path";
+import { checkLocalRelease, checkPublishedSource, requireLocalGitleaks, type CheckedLocalRelease } from "../scripts/local-release-check";
+import { buildMarketplaceCatalog } from "../scripts/marketplace-catalog";
+import { withOwnedTemp } from "../scripts/owned-temp";
+
+function git(cwd: string, ...args: string[]): string {
+  const child = Bun.spawnSync(["git", "-c", "user.name=Proof", "-c", "user.email=proof@example.invalid", "-c", "commit.gpgsign=false", ...args], {
+    cwd, stdout: "pipe", stderr: "ignore", timeout: 10_000,
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: cwd, USERPROFILE: cwd, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: GIT_NULL_CONFIG },
+  });
+  if (!child.success) throw new Error(`fixture-git-failed:${args[0]}`);
+  return child.stdout.toString().trim();
+}
+
+const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+const hostVersion = "19.8.14";
+const repository = "narimanisakhanov-creator/omp-settings-ru";
+const contentHash = digest("installed package");
+
+// The distribution CLI is the network boundary. Exercise the real child process, Git and files,
+// but supply its machine-readable evidence locally; no OMP binary or remote exists in this repo.
+const distribution = `
+const option = key => process.argv[process.argv.indexOf(key) + 1];
+const home = option("--home");
+if (process.env.HOME !== home || process.env.USERPROFILE !== home || process.env.TEMP !== home || process.env.TMP !== home) throw Error("ambient home");
+if (Object.keys(process.env).some(key => /^(?:GH_TOKEN|GITHUB_TOKEN|MAINTENANCE_|OMP_LOCAL_)/i.test(key))) throw Error("controller environment inherited");
+const catalog = await Bun.file(option("--catalog")).json();
+const steps = ["host-version", "marketplace-add", "marketplace-install", "marketplace-panel-ru", "invalid-sha-refused",
+  "legacy-npm-precondition-install", "collision-refused", "migration-missing-catalog-refused", "migration-invalid-sha-refused",
+  "migration-version-conflict-refused", "migration-npm-to-marketplace-features-empty", "legacy-npm-precondition-features-null",
+  "migration-npm-to-marketplace-features-null", "marketplace-panel-ru-after-migration", "uninstall-english",
+  "marketplace-install-older", "auto-off", "auto-notify", "auto-auto", "marketplace-identity-after-auto", "marketplace-panel-ru-after-auto", "uninstall-english-final"];
+const updated = {source: "marketplace", version: catalog.plugins[0].version, sha: catalog.plugins[0].source.sha, contentHash: "${contentHash}"};
+const report = {home, profile: "omp-settings-ru-proof-01234567", personalProfileChanged: false,
+  observations: steps.map(step => ({step, status: "ok", detail: step === "host-version" ? "omp/19.8.14" :
+    step === "marketplace-identity-after-auto" ? JSON.stringify(updated) :
+    step === "marketplace-install" ? JSON.stringify({source:"marketplace", contentHash: "${contentHash}", installPath: home}) : "ok"}))};
+`;
+
+async function fixture(root: string, behavior = "") {
+  root = await realpath(root);
+  const checkout = join(root, "checkout");
+  const staging = join(root, "assets");
+  const scratch = join(root, "checks");
+  await mkdir(join(checkout, "scripts"), { recursive: true });
+  await mkdir(staging);
+  await mkdir(scratch);
+  git(checkout, "init", "-q");
+  await writeFile(join(checkout, ".gitignore"), ".env*\nnode_modules/\n");
+  await writeFile(join(checkout, "scripts/distribution-smoke.ts"), `${distribution}\n${behavior}\nconsole.log(JSON.stringify(report));`);
+  git(checkout, "add", ".");
+  git(checkout, "commit", "-qm", "owned fixture");
+  const sha = git(checkout, "rev-parse", "HEAD");
+  async function checked(catalogSha = sha): Promise<CheckedLocalRelease> {
+    await mkdir(join(checkout, "node_modules"));
+    await writeFile(join(checkout, "node_modules/dependency"), "installed");
+    const version = "0.1.0";
+    const catalog = buildMarketplaceCatalog({ version, repository, commitSha: catalogSha, description: "Русский перевод панели /settings OMP" });
+    const bytes = JSON.stringify(catalog, null, 2) + "\n";
+    await writeFile(join(staging, "marketplace.json"), bytes);
+    const executable = join(scratch, hostVersion, process.platform === "win32" ? "omp.exe" : "omp");
+    await mkdir(join(scratch, hostVersion));
+    await writeFile(executable, "verified host");
+    return {
+      release: { repository, hostVersion, version, tag: "v0.1.0", commitSha: sha, notes: "Release", directory: staging, catalog,
+        assets: [{ name: "marketplace.json", sha256: digest(bytes) }] },
+      executable, executableSha256: digest("verified host"), contentHash,
+    };
+  }
+  return { checkout, staging, scratch, sha, checked };
+}
+
+test("a missing or relative pinned scanner never falls back to PATH", () => withOwnedTemp("local-gate-", root => {
+  for (const path of ["", "gitleaks", root, join(root, "absent.exe")]) {
+    expect(() => requireLocalGitleaks(path)).toThrow("local-gitleaks-required");
+  }
+}));
+
+test("refuses an ignored dotenv and a staged change even for an already verified candidate", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, staging, scratch, sha } = await fixture(root);
+  const env = join(checkout, ".env.local");
+  await writeFile(env, "TEST_ONLY=private\n");
+  await expect(checkLocalRelease(checkout, staging, scratch, sha, true)).rejects.toThrow("local-release-checkout-dirty");
+  git(checkout, "add", "--force", ".env.local");
+  await expect(checkLocalRelease(checkout, staging, scratch, sha, true)).rejects.toThrow("local-release-checkout-dirty");
+  expect(await readFile(env, "utf8")).toBe("TEST_ONLY=private\n");
+}));
+
+test("an assume-unchanged flag cannot hide a replaced gate script from publication", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, scratch, checked } = await fixture(root);
+  git(checkout, "update-index", "--assume-unchanged", "scripts/distribution-smoke.ts");
+  await writeFile(join(checkout, "scripts/distribution-smoke.ts"), "throw new Error('must not execute');");
+  await expect(checkPublishedSource(checkout, await checked(), scratch)).rejects.toThrow("local-release-checkout-dirty");
+}));
+
+test("a tracked personal file fails repository hygiene before dependency resolution", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, staging, scratch } = await fixture(root);
+  await writeFile(join(checkout, "private.log"), "not for publication");
+  git(checkout, "add", "private.log");
+  git(checkout, "commit", "-qm", "private artifact");
+  await expect(checkLocalRelease(checkout, staging, scratch, git(checkout, "rev-parse", "HEAD"), false)).rejects.toThrow("repository-composition-invalid");
+}));
+
+test("an identical tree at a different commit cannot authorize either gate", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, staging, scratch, sha, checked } = await fixture(root);
+  git(checkout, "commit", "--allow-empty", "-qm", "same bytes, different commit");
+  await expect(checkLocalRelease(checkout, staging, scratch, sha, true)).rejects.toThrow("source-head-mismatch");
+  await expect(checkPublishedSource(checkout, await checked(), scratch)).rejects.toThrow("source-head-mismatch");
+}));
+
+test("scratch must be empty and disjoint from both the checkout and staging", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, staging, scratch, sha } = await fixture(root);
+  const check = (path: string) => checkLocalRelease(checkout, staging, path, sha, false);
+  await expect(check(staging)).rejects.toThrow("local-release-directories-overlap");
+  const nested = join(checkout, "empty");
+  await mkdir(nested);
+  await expect(check(nested)).rejects.toThrow("local-release-directories-overlap");
+  await writeFile(join(scratch, "caller"), "keep");
+  await expect(check(scratch)).rejects.toThrow("local-release-directory-not-empty");
+  expect(await readFile(join(scratch, "caller"), "utf8")).toBe("keep");
+}));
+
+test("a self-consistent catalog for a foreign commit cannot reach distribution", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, scratch, checked } = await fixture(root);
+  await expect(checkPublishedSource(checkout, await checked("b".repeat(40)), scratch)).rejects.toThrow("release-catalog-mismatch");
+}));
+
+test("prepublication rechecks the verified host bytes, not just its pathname", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, scratch, checked } = await fixture(root);
+  const proof = await checked();
+  await writeFile(proof.executable, "replaced host");
+  await expect(checkPublishedSource(checkout, proof, scratch)).rejects.toThrow("fixed-host-integrity-failed");
+}));
+
+test("distribution exit zero cannot excuse a failed step, missing proof or a different installed package", async () => {
+  for (const behavior of [
+    'report.observations.find(row => row.step === "auto-auto").status = "failed";',
+    'report.observations.pop();',
+    'report.observations[2].detail = JSON.stringify({source: "marketplace", contentHash: "0".repeat(64)});',
+    'report.personalProfileChanged = true;',
+  ]) {
+    await withOwnedTemp("local-gate-", async root => {
+      const { checkout, scratch, checked } = await fixture(root, behavior);
+      await expect(checkPublishedSource(checkout, await checked(), scratch)).rejects.toThrow("distribution-proof-invalid");
+    });
+  }
+}, 15_000);
+
+test("a correct first install and a green panel cannot mask missing or substituted auto-update evidence", async () => {
+  for (const change of [
+    'report.observations.splice(index, 1);',
+    'report.observations.splice(index - 1, 0, report.observations.splice(index, 1)[0]);',
+    'row.detail = row.detail.slice(0, -1);',
+    'row.detail = JSON.stringify({...updated, source: "npm"});',
+    'row.detail = JSON.stringify({...updated, version: "0.3.0"});',
+    'row.detail = JSON.stringify({...updated, sha: "a".repeat(40)});',
+    'row.detail = JSON.stringify({...updated, contentHash: "b".repeat(64)});',
+  ]) {
+    await withOwnedTemp("local-gate-", async root => {
+      const { checkout, scratch, checked } = await fixture(root, `
+        const index = report.observations.findIndex(row => row.step === "marketplace-identity-after-auto");
+        const row = report.observations[index];
+        ${change}`);
+      await expect(checkPublishedSource(checkout, await checked(), scratch)).rejects.toThrow("distribution-proof-invalid");
+    });
+  }
+}, 20_000);
+
+test("a good report from a failing distribution process is not proof", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, scratch, checked } = await fixture(root, 'process.exitCode = 1;');
+  await expect(checkPublishedSource(checkout, await checked(), scratch)).rejects.toThrow("distribution-catalog-failed");
+}));
+
+test("the caller owns cleanup even when a successful report names a foreign fixture", () => withOwnedTemp("local-gate-", async root => {
+  const keep = join(root, "caller");
+  await mkdir(keep);
+  await writeFile(join(keep, "marker"), "preserve");
+  const { checkout, scratch, checked } = await fixture(root, `report.fixture = ${JSON.stringify(keep)};`);
+  await checkPublishedSource(checkout, await checked(), scratch);
+  expect(await readFile(join(keep, "marker"), "utf8")).toBe("preserve");
+}));
+
+test("the approved catalog must survive a successful distribution run byte for byte", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, scratch, checked } = await fixture(root, 'await Bun.write(option("--catalog"), JSON.stringify(catalog));');
+  await expect(checkPublishedSource(checkout, await checked(), scratch)).rejects.toThrow("release-catalog-mismatch");
+}));
+
+test("a swapped host during catalog smoke invalidates the run", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, scratch, checked } = await fixture(root, 'await Bun.write(option("--executable"), "different host");');
+  await expect(checkPublishedSource(checkout, await checked(), scratch)).rejects.toThrow("fixed-host-integrity-failed");
+}));
+
+test("a successful report cannot hide new ignored source files", () => withOwnedTemp("local-gate-", async root => {
+  const { checkout, scratch, checked } = await fixture(root, 'await Bun.write(new URL("../.env", import.meta.url), "unexpected");');
+  await expect(checkPublishedSource(checkout, await checked(), scratch)).rejects.toThrow("local-release-checkout-dirty");
+}));

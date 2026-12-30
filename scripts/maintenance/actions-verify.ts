@@ -11,7 +11,7 @@ import { changedEntries, planPaths, intendedTree, commitApproved } from "./tree"
 import { CATALOG_PATH } from "./catalog";
 import { selectFixedHostAsset, verifyFixedHostBytes } from "../ci/prepare-host";
 import { expectedLock } from "./measurement-environment";
-import { secretFreeEnvironment } from "./actions-github";
+import { secretFreeEnvironment } from "./policy";
 import { diagnostic } from "./diagnostics";
 
 // Keep nearby test output, not Bun's often much longer list of skipped tests.
@@ -58,7 +58,7 @@ export async function runVerificationCheck(worktree: string, timeout: number, en
   try {
     const [stdout, stderr, code] = await Promise.all([checkDiagnostic(child.stdout), checkDiagnostic(child.stderr), child.exited]);
     if (code !== 0) {
-      console.error(`verify-build-smoke-failed\n${[stderr, stdout].filter(Boolean).join("\n")}`);
+      if (!process.env.OMP_LOCAL_ACCEPTED_SHA) console.error(`verify-build-smoke-failed\n${[stderr, stdout].filter(Boolean).join("\n")}`);
       throw new Error("verify-build-smoke-failed");
     }
   } finally { clearTimeout(timer); }

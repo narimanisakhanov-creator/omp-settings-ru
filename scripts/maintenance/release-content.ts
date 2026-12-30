@@ -139,7 +139,7 @@ export function renderCompatibility(versions: readonly string[], coverage: reado
     ...rows,
     "",
     "Для установленной версии сверяйтесь с [выпуском](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest). Вне таблицы полное покрытие не гарантируется.",
-    `[Манифест](https://github.com/${RELEASE_REPOSITORY}/blob/main/test/fixtures/host-snapshots/supported-hosts.json) · [Проверки CI](https://github.com/${RELEASE_REPOSITORY}/blob/main/.github/workflows/check.yml) · [Как проверяется панель](CONTRIBUTING.md#матрица-и-peer-диапазон)`,
+    `[Манифест](https://github.com/${RELEASE_REPOSITORY}/blob/main/test/fixtures/host-snapshots/supported-hosts.json) · [Проверки выпуска](https://github.com/${RELEASE_REPOSITORY}/blob/main/docs/maintenance.md#выпуск) · [Как проверяется панель](CONTRIBUTING.md#матрица-и-peer-диапазон)`,
   ].join("\n");
 }
 
@@ -432,7 +432,7 @@ export function renderTranslationUpdate(input: ReleaseContentInput): ReleaseCont
   if (!changes.length) changes.push("No new translations were needed for this version.");
   if (removed.length) changes.push(`Settings removed from OMP ${input.upstreamVersion}: ${removed.length}. Historical translations are retained.`);
 
-  // release.yml extracts a single H2 section. Keep both languages and the file list inside it.
+  // Release notes are one H2 section. Keep both languages and the file list inside it.
   const changelogSection = [
     `## ${input.releaseVersion}`,
     `OMP ${input.previousHostVersion} → ${input.upstreamVersion}.`,

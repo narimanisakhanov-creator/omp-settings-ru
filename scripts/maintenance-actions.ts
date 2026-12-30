@@ -7,8 +7,7 @@ import { HostedGitHub, type ObservedOutcome } from "./maintenance/actions-github
 import { prepareCandidate, PreparationError } from "./maintenance/actions-candidate";
 import { snapshotValue } from "./maintenance/snapshots";
 import { verifyCandidate } from "./maintenance/actions-verify";
-import { publishCandidate, finalizeCandidate } from "./maintenance/actions-publish";
-import { checkRetryDecision, MacosCapacityCooldown } from "./maintenance/check-recovery";
+import { checkRetryDecision } from "./maintenance/check-recovery";
 import { parseCatalogJSON, CATALOG_PATH } from "./maintenance/catalog";
 import type { ControllerPolicy } from "./maintenance/contracts";
 import { translateCandidate } from "./maintenance/translate";
@@ -207,7 +206,7 @@ async function output(discovery: Discovery): Promise<void> {
 }
 async function main(): Promise<void> {
   const args = process.argv.slice(2); const command = args[0];
-  if (!["discover", "prepare", "translate", "verify", "publish-candidate", "finalize"].includes(command ?? "")) throw new Error("maintenance-command-invalid");
+  if (!["discover", "prepare", "translate", "verify"].includes(command ?? "")) throw new Error("maintenance-command-invalid");
   const checkout = process.cwd();
   if (process.env.GITHUB_ACTIONS === "true" && (process.env.GITHUB_REF !== "refs/heads/main" || !["schedule", "workflow_dispatch"].includes(process.env.GITHUB_EVENT_NAME ?? ""))) throw new Error("trusted-main-workflow-required");
   const accepted = command === "translate"
@@ -269,20 +268,6 @@ async function main(): Promise<void> {
     const root = resolve(option(args, "--bundle") ?? ""); const candidate = await validateBundle(root);
     if (candidate.baseSha !== baseSha || candidate.runId !== process.env.GITHUB_RUN_ID || candidate.runAttempt !== process.env.GITHUB_RUN_ATTEMPT) throw new Error("verification-origin-mismatch");
     await verifyCandidate(checkout, root, policy, readToken);
-  } else {
-    const token = maintenanceToken;
-    if (!token) throw new Error("maintenance-pat-required");
-    const github = new HostedGitHub(policy, token);
-    if (command === "publish-candidate") await publishCandidate(checkout, resolve(option(args, "--bundle") ?? ""), github, process.env.MAINTENANCE_ARTIFACT_ID ?? "");
-    else {
-      try {
-        const outcome = await finalizeCandidate(checkout, option(args, "--version") ?? "", github);
-        if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `outcome=${outcome}\n`);
-      } catch (error) {
-        if (!(error instanceof MacosCapacityCooldown)) throw error;
-        if (process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, `outcome=deferred\nreason=${MACOS_CAPACITY_COOLDOWN}\nretryable=false\nretry_at=${error.retryAt}\nretry_sha=${error.retrySha}\n`);
-      }
-    }
   }
 }
 type TranslationStage = "bundle" | "input" | "translate" | "output";
@@ -349,7 +334,7 @@ function translationFailure(error: unknown): string {
 }
 if (import.meta.main) {
   const command = process.argv[2];
-  const stage = command === "publish-candidate" || command === "finalize" || command === "discover" || command === "prepare" || command === "translate" || command === "verify" ? command : "invalid-command";
+  const stage = command === "discover" || command === "prepare" || command === "translate" || command === "verify" ? command : "invalid-command";
   const outcomeStage: OutcomeStage = stage === "discover" || stage === "prepare" || stage === "translate" || stage === "verify" ? stage : "publish";
   const runId = process.env.GITHUB_RUN_ID ?? "";
   const attempt = process.env.GITHUB_RUN_ATTEMPT ?? "";

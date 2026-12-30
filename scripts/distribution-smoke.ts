@@ -495,6 +495,13 @@ try {
       return `${mode}:omp-settings-ru=${after.plugins["omp-settings-ru"]!.version},omp-fixture-plugin=${expectedFixture},catalogRefreshed=${refreshed}`;
     });
   }
+  await step("marketplace-identity-after-auto", async () => {
+    const installed = await identity({version: own.version, sha: own.source.sha});
+    if (installed.source !== "marketplace") throw new Error("marketplace-channel-expected");
+    if (installed.contentHash !== marketplaceInstall.contentHash) throw new Error("auto-installed-content-mismatch");
+    // Keep the verified identity independent of the installation path and the step detail limit.
+    return {source: installed.source, version: own.version, sha: own.source.sha, contentHash: installed.contentHash};
+  });
   await step("marketplace-panel-ru-after-auto", async () => {
     await must(["plugin", "enable", "omp-settings-ru@omp-settings-ru"]);
     return panel("ru");

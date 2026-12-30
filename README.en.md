@@ -3,7 +3,6 @@
 <p align="center">Search Oh My Pi settings in Russian and read the descriptions without leaving <code>/settings</code>.</p>
 <p align="center">
 <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest"><img src="https://img.shields.io/github/v/release/narimanisakhanov-creator/omp-settings-ru?label=release&color=bd3a80" alt="Release"></a>
-<a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml"><img src="https://github.com/narimanisakhanov-creator/omp-settings-ru/actions/workflows/check.yml/badge.svg?branch=main" alt="CI"></a>
 </p>
 <p align="center"><a href="#install"><b>Install</b></a> · <a href="https://narimanisakhanov-creator.github.io/omp-settings-ru/en.html#demo">Compare translations</a> · <a href="#compatibility">Compatibility</a> · <a href="README.md">Русский</a></p>
 

@@ -1,1257 +1,697 @@
-import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Server } from "bun";
-import { classifyOutcomeReason, outcomeFromJobs } from "../scripts/maintenance/outcome";
+import { dirname, join } from "node:path";
 
-/**
- * Domain and end-to-end proof for the local maintenance watcher.
- *
- * The watcher and its installer are Windows PowerShell 5.1 scripts, so these cases run only on
- * Windows. Every case drives the real script through `powershell.exe` with an isolated
- * `LOCALAPPDATA` root, a fixture `gh` process and a loopback registry. Nothing here touches the
- * real scheduled task, the real checkout or the real GitHub account, and no case installs a task.
- */
-
-const windows = process.platform === "win32";
-const it = windows ? test : test.skip;
-
-// Every case starts a real Windows PowerShell 5.1 process for the watcher and one more for each
-// fixture `gh` command, which is far slower than in-process work; the default five-second budget
-// would time out healthy cases.
-setDefaultTimeout(120_000);
-
-const SYSTEM_ROOT = process.env.SystemRoot ?? "C:\\Windows";
-const POWERSHELL = join(SYSTEM_ROOT, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-const REPOSITORY = "narimanisakhanov-creator/omp-settings-ru";
-const WATCHER = join(import.meta.dir, "..", "scripts", "maintenance-watch.ps1");
-const INSTALLER = join(import.meta.dir, "..", "scripts", "install-maintenance-watch.ps1");
-const WINDOW_FIXTURE = join(import.meta.dir, "fixtures", "upstream-window.json");
-const BASE = "a".repeat(40);
-const TASK_NAME = "omp-settings-ru-upstream-watch";
-const WORKFLOW = "upstream-watch.yml";
-const WATCHER_REMOTE_PATH = `repos/${REPOSITORY}/contents/scripts/maintenance-watch.ps1?ref=main`;
-
-const WORKFLOW_PATH = `repos/${REPOSITORY}/actions/workflows/${WORKFLOW}`;
-const VARIABLES_PATH = `repos/${REPOSITORY}/actions/variables?per_page=100&page=1`;
-const VARIABLES_PAGE2_PATH = `repos/${REPOSITORY}/actions/variables?per_page=100&page=2`;
-const RUNS_PATH = `repos/${REPOSITORY}/actions/workflows/${WORKFLOW}/runs?per_page=100&page=1`;
-const COMMIT_PATH = `repos/${REPOSITORY}/commits/main`;
-const PULLS_PATH = `repos/${REPOSITORY}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=1`;
-const PACKAGE_PATH = `repos/${REPOSITORY}/contents/package.json?ref=main`;
-const POLICY_PATH = `repos/${REPOSITORY}/contents/maintenance.config.json?ref=main`;
-const SUPPORT_PATH = `repos/${REPOSITORY}/contents/test/fixtures/host-snapshots/supported-hosts.json?ref=main`;
-const releasePath = (version: string) => `repos/${REPOSITORY}/releases/tags/v${version}`;
-
-/** Fixture `gh`: replays one scenario file, records every invocation, never opens a socket. */
-const FAKE_GH = String.raw`param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Arguments)
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
-# Like the native gh, the fixture writes UTF-8; the watcher decodes redirected output as UTF-8.
-try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
-function Get-Prop {
-    param($Value, [string]$Name)
-    if ($null -eq $Value) { return }
-    $property = $Value.PSObject.Properties[$Name]
-    if ($null -eq $property) { return }
-    Write-Output -NoEnumerate $property.Value
-}
-$dir = $env:OMP_WATCH_FIXTURE
-if ([string]::IsNullOrEmpty($dir)) { Write-Output 'fixture-missing'; exit 90 }
-$scenario = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText((Join-Path $dir 'scenario.json')))
-$entry = [ordered]@{ args = @($Arguments) }
-[IO.File]::AppendAllText((Join-Path $dir 'calls.jsonl'), ((ConvertTo-Json -InputObject $entry -Compress) + [Environment]::NewLine))
-if ($Arguments.Count -eq 0) { Write-Output 'no-arguments'; exit 91 }
-$path = $null
-for ($index = 1; $index -lt $Arguments.Count; $index++) {
-    $current = $Arguments[$index]
-    if ($current -eq '-H') { $index++; continue }
-    if ($current.StartsWith('-')) { continue }
-    $path = $current
-}
-$hang = Get-Prop $scenario 'hang'
-if ($null -ne $hang) {
-    $hangCommand = [string](Get-Prop $hang 'command')
-    $hangPath = [string](Get-Prop $hang 'path')
-    if ([string]$Arguments[0] -eq $hangCommand -and ([string]::IsNullOrEmpty($hangPath) -or $hangPath -eq $path)) {
-        $pidFile = [string](Get-Prop $hang 'pidFile')
-        if (-not [string]::IsNullOrEmpty($pidFile)) { [IO.File]::WriteAllText($pidFile, [string]$PID) }
-        $seconds = 0
-        $declaredSeconds = Get-Prop $hang 'seconds'
-        if ($null -ne $declaredSeconds) { $seconds = [int]$declaredSeconds }
-        if ((Get-Prop $hang 'tree') -eq $true -and -not [string]::IsNullOrEmpty($pidFile)) {
-            $env:OMP_TREE_CHILD_PID = $pidFile + '.child'
-            $env:OMP_TREE_GRANDCHILD_PID = $pidFile + '.grandchild'
-            $env:OMP_TREE_SECONDS = [string]$seconds
-            $treeStart = New-Object System.Diagnostics.ProcessStartInfo
-            $treeStart.FileName = [IO.Path]::Combine($PSHOME, 'powershell.exe')
-            $treeStart.Arguments = '-NoProfile -NonInteractive -File "' + [IO.Path]::Combine($dir, 'tree-child.ps1') + '"'
-            $treeStart.UseShellExecute = $false
-            $treeStart.CreateNoWindow = $true
-            # No redirection: the child inherits the root's stdout/stderr pipes.
-            $tree = New-Object System.Diagnostics.Process
-            $tree.StartInfo = $treeStart
-            [void]$tree.Start()
-            [void]$tree.WaitForExit()
-            exit 0
-        }
-        if ($seconds -gt 0) { Start-Sleep -Seconds $seconds }
-        exit 0
-    }
-}
-if ($Arguments[0] -eq 'auth') { exit [int](Get-Prop $scenario 'auth') }
-if ($Arguments[0] -eq 'workflow') {
-    $dispatch = Get-Prop $scenario 'dispatch'
-    $message = Get-Prop $dispatch 'stdout'
-    if (-not [string]::IsNullOrEmpty([string]$message)) { Write-Output ([string]$message) }
-    exit [int](Get-Prop $dispatch 'exit')
-}
-if ($Arguments[0] -eq 'run') {
-    $outcome = Get-Prop $scenario 'outcome'
-    if ((Get-Prop $outcome 'artifact') -ne $true) { Write-Output 'artifact not found'; exit 1 }
-    $target = $null
-    for ($index = 1; $index -lt $Arguments.Count; $index++) {
-        if ($Arguments[$index] -eq '--dir' -and ($index + 1) -lt $Arguments.Count) { $target = $Arguments[$index + 1]; break }
-    }
-    if ([string]::IsNullOrEmpty($target)) { Write-Output 'dir-missing'; exit 95 }
-    if (-not (Test-Path -LiteralPath $target -PathType Container)) { New-Item -ItemType Directory -Path $target -Force | Out-Null }
-    [IO.File]::WriteAllText((Join-Path $target 'maintenance-outcome.json'), [string](Get-Prop $outcome 'content'))
-    exit 0
-}
-if ($Arguments[0] -ne 'api') { Write-Output 'unsupported-command'; exit 92 }
-if ([string]::IsNullOrEmpty($path)) { Write-Output 'path-missing'; exit 93 }
-$table = Get-Prop $scenario 'api'
-$match = $null
-if ($null -ne $table) { $match = $table.PSObject.Properties[$path] }
-if ($null -eq $match) {
-    Write-Output 'HTTP 404'
-    exit 1
-}
-$status = 200
-$declared = Get-Prop $match.Value 'status'
-if ($null -ne $declared) { $status = [int]$declared }
-if ($status -ne 200) {
-    Write-Output ('HTTP ' + $status)
-    exit 1
-}
-$body = Get-Prop $match.Value 'body'
-if (-not ($body -is [string])) { Write-Output 'fixture-body-invalid'; exit 94 }
-Write-Output $body
-exit 0
-`;
-
-/** Intermediate fixture process: records itself, starts the grandchild, and waits for it. */
-const TREE_CHILD = String.raw`Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
-[IO.File]::WriteAllText($env:OMP_TREE_CHILD_PID, [string]$PID)
-$start = New-Object System.Diagnostics.ProcessStartInfo
-$start.FileName = [IO.Path]::Combine($PSHOME, 'powershell.exe')
-$start.Arguments = '-NoProfile -NonInteractive -File "' + [IO.Path]::Combine($env:OMP_WATCH_FIXTURE, 'tree-grandchild.ps1') + '"'
-$start.UseShellExecute = $false
-$start.CreateNoWindow = $true
-# No redirection: the grandchild inherits this process's stdout/stderr handles.
-$grandchild = New-Object System.Diagnostics.Process
-$grandchild.StartInfo = $start
-[void]$grandchild.Start()
-[void]$grandchild.WaitForExit()
-`;
-
-/** Leaf fixture process: records itself and blocks while holding inherited stdout/stderr. */
-const TREE_GRANDCHILD = String.raw`Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
-[IO.File]::WriteAllText($env:OMP_TREE_GRANDCHILD_PID, [string]$PID)
-Start-Sleep -Seconds ([int]$env:OMP_TREE_SECONDS)
-`;
-
-interface ScenarioResponse { status?: number; body?: unknown }
-interface Scenario {
-  auth?: number;
-  api?: Record<string, ScenarioResponse>;
-  dispatch?: { exit?: number; stdout?: string };
-  outcome?: { artifact?: boolean; content?: string };
-  hang?: { command?: string; path?: string; seconds?: number; pidFile?: string; tree?: boolean };
-}
-
-interface WatcherWorkspace {
-  root: string;
-  localAppData: string;
-  watchRoot: string;
-  fixture: string;
-  gh: string;
-}
-
-interface InstallerWorkspace extends WatcherWorkspace {
-  installer: string;
-}
-
-interface Tick {
-  code: number;
-  decision: string;
-  payload: Record<string, unknown>;
-  stdout: string;
-  stderr: string;
-}
-
+// The only real child of the launcher is Bun running the fixture below. The installer sees a
+// recorded Git tree and a private in-memory scheduler, never the machine's tasks or a remote.
+const it = process.platform === "win32" ? test : test.skip;
+const system = process.env.SystemRoot ?? "C:\\Windows";
+const powershell = join(system, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+// A scenario starts up to 15 separate Windows PowerShell 5.1 processes. Bound each child
+// separately; an aggregate 20 s deadline used to kill healthy children mid-JSON.
+const shortScenario = 60_000;
+const longScenario = 120_000;
+const accepted = "a".repeat(40);
+const taskName = "omp-settings-ru-upstream-watch";
 const temporary: string[] = [];
-let server: Server<unknown> | null = null;
-let registryMode: { status: number; packument: unknown } = { status: 200, packument: {} };
-
-beforeAll(() => {
-  if (!windows) return;
-  server = Bun.serve({
-    hostname: "127.0.0.1",
-    port: 0,
-    fetch(request) {
-      const url = new URL(request.url);
-      if (!url.pathname.includes("pi-coding-agent")) return new Response("not found", { status: 404 });
-      if (registryMode.status !== 200) return new Response("registry failure", { status: registryMode.status });
-      return Response.json(registryMode.packument);
-    },
-  });
-});
-
-afterAll(async () => {
+afterEach(async () => {
   await Promise.all(temporary.splice(0).map(path => rm(path, { recursive: true, force: true })));
-  server?.stop(true);
-  server = null;
 });
 
-function stablePackument(versions: readonly string[], latest: string) {
-  return {
-    "dist-tags": { latest },
-    versions: Object.fromEntries(versions.map(version => [version, { version }])),
-  };
-}
-
-/**
- * Isolated watch root: a directory whose name carries both spaces and Cyrillic, so every path the
- * scripts build is exercised against the characters that break naive quoting.
- */
-async function workspace(name: string, withInstaller: boolean): Promise<InstallerWorkspace> {
-  const root = await mkdtemp(join(tmpdir(), `omp watch Тест ${name} `));
-  temporary.push(root);
-  const localAppData = join(root, "local app data");
-  const watchRoot = join(localAppData, "omp-settings-ru", "maintenance");
-  const fixture = join(root, "fixture");
-  const scripts = join(root, "scripts");
-  await mkdir(watchRoot, { recursive: true });
-  await mkdir(fixture, { recursive: true });
-  await mkdir(scripts, { recursive: true });
-  const gh = join(fixture, "gh.ps1");
-  await writeFile(gh, FAKE_GH);
-  const config = {
-    schemaVersion: 1,
-    repository: REPOSITORY,
-    branch: "main",
-    workflow: WORKFLOW,
-    registry: `http://127.0.0.1:${server?.port ?? 1}`,
-    gh,
-  };
-  await writeFile(join(watchRoot, "config.json"), JSON.stringify(config, null, 2));
-  let installer = "";
-  if (withInstaller) {
-    await writeFile(join(scripts, "maintenance-watch.ps1"), await readFile(WATCHER, "utf8"));
-    installer = join(scripts, "install-maintenance-watch.ps1");
-    await writeFile(installer, await readFile(INSTALLER, "utf8"));
-    await writeFile(
-      join(root, "package.json"),
-      JSON.stringify({ name: "omp-settings-ru", repository: { type: "git", url: `git+https://github.com/${REPOSITORY}.git` } }),
-    );
-  }
-  return { root, localAppData, watchRoot, fixture, gh, installer };
-}
-
-/**
- * Scenario bodies are written as raw JSON text, exactly like `gh api` output: PowerShell would
- * otherwise re-wrap arrays through `ConvertTo-Json -InputObject`, so the fixture never serializes.
- */
-async function writeScenario(space: WatcherWorkspace, scenario: Scenario) {
-  const api = Object.fromEntries(
-    Object.entries(scenario.api ?? {}).map(([path, response]) => [
-      path,
-      typeof response.body === "string" || response.body === undefined ? response : { ...response, body: JSON.stringify(response.body) },
-    ]),
-  );
-  await writeFile(join(space.fixture, "scenario.json"), JSON.stringify({ ...scenario, api }, null, 2));
-}
-
-/** One recorded fixture call; the shape is validated before it is trusted. */
-function parseCall(line: string): readonly string[] {
-  const value: unknown = JSON.parse(line);
-  if (typeof value !== "object" || value === null || !("args" in value)) throw new Error("fixture-call-invalid");
-  const args: unknown = value.args;
-  if (!Array.isArray(args) || args.some(entry => typeof entry !== "string")) throw new Error("fixture-call-invalid");
-  return args as readonly string[];
-}
-
-async function calls(space: WatcherWorkspace): Promise<readonly (readonly string[])[]> {
-  const path = join(space.fixture, "calls.jsonl");
-  if (!existsSync(path)) return [];
-  return (await readFile(path, "utf8"))
-    .split("\n")
-    .filter(line => line.trim().length > 0)
-    .map(parseCall);
-}
-
-async function dispatches(space: WatcherWorkspace) {
-  return (await calls(space)).filter(args => args[0] === "workflow" && args[1] === "run");
-}
-
-/** PID the fixture wrote immediately before it blocked, so cleanup is checked without guessing. */
-async function fixturePid(pidFile: string): Promise<number> {
-  const pid = Number((await readFile(pidFile, "utf8")).trim());
-  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("fixture-pid-invalid");
-  return pid;
-}
-
-/** The watcher must leave no owned gh process behind after its deadline. */
-function processAlive(pid: number): boolean {
-  const probe = Bun.spawnSync(
-    [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", `if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { 'running' } else { 'gone' }`],
-    { stdout: "pipe", stderr: "pipe", timeout: 30_000 },
-  );
-  if (probe.exitCode !== 0) throw new Error("process-probe-failed");
-  return probe.stdout.toString().trim() === "running";
-}
-
-/** Bounded wait for a killed PID: taskkill can return before a child leaves the process table. */
-function processGone(pid: number): boolean {
-  const script = [
-    `$process = Get-Process -Id ${pid} -ErrorAction SilentlyContinue`,
-    "if ($null -ne $process) { [void]$process.WaitForExit(5000); $process.Dispose() }",
-    `if (Get-Process -Id ${pid} -ErrorAction SilentlyContinue) { 'running' } else { 'gone' }`,
-  ].join("; ");
-  const probe = Bun.spawnSync(
-    [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", script],
-    { stdout: "pipe", stderr: "pipe", timeout: 30_000 },
-  );
-  if (probe.exitCode !== 0) throw new Error("process-probe-failed");
-  const state = probe.stdout.toString().trim();
-  if (state !== "running" && state !== "gone") throw new Error("process-probe-invalid");
-  return state === "gone";
-}
-
-/** Stops only the PIDs this case recorded, so a failed assertion cannot leak its fixture tree. */
-function stopOwnedPids(pids: readonly number[]): void {
-  for (const pid of pids) {
-    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-    Bun.spawnSync(
-      [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", `Stop-Process -Id ${pid} -Force -ErrorAction SilentlyContinue`],
-      { stdout: "pipe", stderr: "pipe", timeout: 10_000 },
-    );
-  }
-}
-
-function lastJsonLine(stdout: string): Record<string, unknown> {
-  const lines = stdout.split(/\r?\n/).filter(line => line.trim().startsWith("{"));
-  return lines.length === 0 ? {} : (JSON.parse(lines[lines.length - 1]!) as Record<string, unknown>);
-}
-
-async function tick(space: WatcherWorkspace, args: readonly string[] = [], env: Record<string, string> = {}): Promise<Tick> {
-  // The fixture registry runs in this process, so the tick must not block the event loop.
-  const child = Bun.spawn([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", WATCHER, ...args], {
-    env: { ...process.env, LOCALAPPDATA: space.localAppData, OMP_WATCH_FIXTURE: space.fixture, MAINTENANCE_GH_TOKEN: "", ...env },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-  const payload = lastJsonLine(stdout);
-  return { code, decision: String(payload.decision ?? ""), payload, stdout, stderr };
-}
-
-/**
- * The mutex the watcher takes for a root. The name is derived inside the watcher (SHA-256 of the
- * root), so the test asks the script for it — with `OMP_WATCH_PRINT_MUTEX=1` the tick prints the
- * name and stops before the network, the state and the log — instead of keeping a second copy of
- * the formula that could silently drift from `Get-MutexName`.
- */
-async function mutexName(space: WatcherWorkspace): Promise<string> {
-  const result = await tick(space, [], { OMP_WATCH_PRINT_MUTEX: "1" });
-  expect(result.code).toBe(0);
-  if (typeof result.payload.mutex !== "string") throw new Error("mutex-name-unavailable");
-  return result.payload.mutex;
-}
-
-/**
- * Starts a PowerShell holder that takes `name` and blocks until `release` exists. The holder must
- * exit on its own — killing it would leave the named mutex owned by a dying process and leak
- * "busy" into the remaining cases — so callers release it and await exit in a `finally`.
- */
-async function holdMutex(name: string, release: string, directory: string) {
-  const holder = join(directory, "hold.ps1");
-  await writeFile(
-    holder,
-    [
-      "param([string]$Release, [string]$Name)",
-      "Set-StrictMode -Version Latest",
-      "$mutex = New-Object System.Threading.Mutex -ArgumentList $false, $Name",
-      "if (-not $mutex.WaitOne(0)) { Write-Output 'blocked'; exit 3 }",
-      "Write-Output 'ready'",
-      "[Console]::Out.Flush()",
-      "while (-not (Test-Path -LiteralPath $Release)) { Start-Sleep -Milliseconds 50 }",
-      "[void]$mutex.ReleaseMutex()",
-    ].join("\n"),
-  );
-  const child = Bun.spawn([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", holder, release, name], { stdout: "pipe", stderr: "ignore" });
-  const reader = child.stdout.getReader();
-  const decoder = new TextDecoder();
-  let seen = "";
-  while (!seen.includes("ready") && !seen.includes("blocked")) {
-    const next = await reader.read();
-    if (next.done) break;
-    seen += decoder.decode(next.value);
-  }
-  reader.releaseLock();
-  return { child, seen };
-}
-
-/** Releases a holder started by `holdMutex` and waits until it has exited. */
-async function releaseHolder(child: { exited: Promise<number>; kill: () => void }, release: string) {
-  await writeFile(release, "release\n");
-  // A real OS process either exits or does not; fake timers cannot advance that clock. The race is a
-  // watchdog that turns a wedged holder into a killed one instead of a hung test.
-  const exited = await Promise.race([child.exited, Bun.sleep(15_000).then(() => null)]);
-  if (exited === null) child.kill();
-  await child.exited;
-}
-
-/** Healthy accepted state: three supported versions, matching registry window, nothing pending. */
-function healthyApi(overrides: Record<string, ScenarioResponse> = {}): Record<string, ScenarioResponse> {
-  return {
-    [WORKFLOW_PATH]: { body: { state: "active" } },
-    [VARIABLES_PATH]: { body: { total_count: 0, variables: [] } },
-    [RUNS_PATH]: { body: { total_count: 0, workflow_runs: [] } },
-    [COMMIT_PATH]: { body: { sha: BASE } },
-    [PACKAGE_PATH]: { body: JSON.stringify({ devDependencies: { "@oh-my-pi/pi-coding-agent": "18.13.3" } }) },
-    [POLICY_PATH]: { body: JSON.stringify({ controller: { controllerLogin: REPOSITORY.split("/")[0] } }) },
-    [SUPPORT_PATH]: { body: JSON.stringify({ versions: [{ version: "18.13.1" }, { version: "18.13.2" }, { version: "18.13.3" }] }) },
-    [PULLS_PATH]: { body: [] },
-    ...overrides,
-  };
-}
-
-const maintenanceBody = (releaseVersion: string) =>
-  `Автоматически проверенная поддержка.\n\n<!-- omp-maintenance:v1 -->\n${JSON.stringify({
-    schemaVersion: 1,
-    repository: REPOSITORY,
-    upstreamVersion: "18.13.3",
-    releaseVersion,
-    baseSha: BASE,
-    headSha: "b".repeat(40),
-    runId: "123",
-    runAttempt: "2",
-    artifactId: "42",
-    manifestSha256: "c".repeat(64),
-  })}\n<!-- /omp-maintenance -->`;
-
-const mergedPull = (releaseVersion: string) => ({
-  number: 7,
-  state: "closed",
-  merged_at: "2026-10-20T00:00:00Z",
-  body: maintenanceBody(releaseVersion),
-  user: { login: REPOSITORY.split("/")[0], type: "User" },
-  base: { ref: "main", repo: { full_name: REPOSITORY } },
-  head: { ref: "upgrade/omp-18.13.3", sha: "b".repeat(40), repo: { full_name: REPOSITORY } },
-});
-
-const publishedRelease = (releaseVersion: string) => ({ tag_name: `v${releaseVersion}`, draft: false, published_at: "2026-10-21T00:00:00Z" });
-
-/** A finished run that already recorded an outcome artifact for the current base. */
-const completedRunOnBase = (id: number, created: string) => ({
-  id,
-  run_attempt: 1,
-  status: "completed",
-  conclusion: "failure",
-  head_sha: BASE,
-  created_at: created,
-});
-
-const hoursAgo = (hours: number) => new Date(Date.now() - hours * 60 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
-
-const blockedOutcome = (reason: string, retryable: boolean) =>
-  JSON.stringify({ schemaVersion: 1, baseSha: BASE, candidateVersion: "18.13.4", stage: "verify", outcome: "blocked", reason, retryable });
-
-async function capacityScenario(space: WatcherWorkspace, created: string, retryAt: unknown, options: {
-  pending?: boolean;
-  pull?: Record<string, unknown>;
-  otherRun?: Record<string, unknown>;
-  run?: Record<string, unknown>;
-  outcome?: Record<string, unknown>;
-} = {}) {
-  const run = {
-    ...completedRunOnBase(40935638546, created), conclusion: "success", event: "workflow_dispatch",
-    path: `.github/workflows/${WORKFLOW}`, head_branch: "main", repository: { full_name: REPOSITORY }, ...options.run,
-  };
-  const other = options.otherRun ?? completedRunOnBase(40935638545, new Date(Date.parse(created) - 600_000).toISOString());
-  registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-  await writeScenario(space, {
-    api: healthyApi({
-      [RUNS_PATH]: { body: { total_count: 2, workflow_runs: [other, run] } },
-      [PULLS_PATH]: { body: options.pending === false ? [] : [options.pull ?? { ...mergedPull("0.6.0"), state: "open", merged_at: null }] },
-    }),
-    outcome: { artifact: true, content: JSON.stringify({
-      schemaVersion: 1, baseSha: BASE, candidateVersion: "18.13.3", stage: "discover", outcome: "deferred",
-      reason: "macos-capacity-cooldown", retryable: false, retryAt, ...options.outcome,
-    }) },
-  });
-}
-describe("watcher domain decisions", () => {
-  it("reports no-work when the published window already equals the registry window", async () => {
-    const space = await workspace("no-work", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    await writeScenario(space, { api: healthyApi() });
-    const result = await tick(space);
-    expect(result.decision).toBe("no-work");
-    expect(result.code).toBe(0);
-    expect(result.payload.window).toEqual(["18.13.1", "18.13.2", "18.13.3"]);
-    expect(result.payload.active).toEqual(["18.13.1", "18.13.2", "18.13.3"]);
-    expect(await dispatches(space)).toEqual([]);
-  });
-
-  it("dispatches once, without a version input, when the registry window moved", async () => {
-    const space = await workspace("window-moved", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(space, { api: healthyApi() });
-    const result = await tick(space);
-    expect(result.decision).toBe("dispatched");
-    expect(result.payload.reason).toBe("support-window-mismatch");
-    const sent = await dispatches(space);
-    expect(sent).toHaveLength(1);
-    expect(sent[0]).toEqual(["workflow", "run", WORKFLOW, "--repo", REPOSITORY, "--ref", "main"]);
-    const state = JSON.parse(await readFile(join(space.watchRoot, "state.json"), "utf8")) as Record<string, unknown>;
-    expect(Object.keys(state).sort()).toEqual(["baseSha", "decision", "lastDispatchAt", "lastError", "lastIntentAt", "latest", "schemaVersion"]);
-    expect(state.latest).toBe("18.13.4");
-    expect(state.baseSha).toBe(BASE);
-    expect(typeof state.lastDispatchAt).toBe("string");
-  });
-
-  it("stops on a queued or running run without dispatching a second one", async () => {
-    const space = await workspace("active-run", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(space, {
-      api: healthyApi({ [RUNS_PATH]: { body: { total_count: 1, workflow_runs: [{ id: 5, status: "queued", created_at: "2026-10-28T00:00:00Z" }] } } }),
-    });
-    const queued = await tick(space);
-    expect(queued.decision).toBe("active-run");
-    expect(queued.code).toBe(0);
-    expect(await dispatches(space)).toEqual([]);
-
-    const running = await workspace("running-run", false);
-    await writeScenario(running, {
-      api: healthyApi({ [RUNS_PATH]: { body: { total_count: 1, workflow_runs: [{ id: 6, status: "in_progress", created_at: "2026-10-28T00:00:00Z" }] } } }),
-    });
-    const inProgress = await tick(running);
-    expect(inProgress.decision).toBe("active-run");
-    expect(await dispatches(running)).toEqual([]);
-  });
-
-  it("honours a pause variable on a later page and fails closed when variables are unreadable", async () => {
-    const paused = await workspace("paused", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    const filler = Array.from({ length: 100 }, (_, index) => ({ name: `OTHER_${index}`, value: "false" }));
-    await writeScenario(paused, {
-      api: healthyApi({
-        [VARIABLES_PATH]: { body: { total_count: 101, variables: filler } },
-        [VARIABLES_PAGE2_PATH]: { body: { total_count: 101, variables: [{ name: "MAINTENANCE_PAUSED", value: "true" }] } },
-      }),
-    });
-    const pausedResult = await tick(paused);
-    expect(pausedResult.decision).toBe("paused");
-    expect(pausedResult.code).toBe(0);
-    expect(await dispatches(paused)).toEqual([]);
-
-    const unreadable = await workspace("paused-unreadable", false);
-    await writeScenario(unreadable, { api: healthyApi({ [VARIABLES_PATH]: { status: 403 } }) });
-    const unreadableResult = await tick(unreadable);
-    expect(unreadableResult.decision).toBe("maintenance-pause-unreadable");
-    expect(unreadableResult.code).toBe(1);
-    expect(await dispatches(unreadable)).toEqual([]);
-  });
-
-  it("refuses an invalid pause value and skips a disabled workflow", async () => {
-    const invalid = await workspace("paused-invalid", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(invalid, {
-      api: healthyApi({ [VARIABLES_PATH]: { body: { total_count: 1, variables: [{ name: "MAINTENANCE_PAUSED", value: "yes" }] } } }),
-    });
-    const invalidResult = await tick(invalid);
-    expect(invalidResult.decision).toBe("maintenance-pause-invalid");
-    expect(invalidResult.code).toBe(1);
-
-    const disabled = await workspace("workflow-disabled", false);
-    await writeScenario(disabled, { api: healthyApi({ [WORKFLOW_PATH]: { body: { state: "disabled_manually" } } }) });
-    const disabledResult = await tick(disabled);
-    expect(disabledResult.decision).toBe("workflow-disabled");
-    expect(disabledResult.code).toBe(0);
-    expect(await dispatches(disabled)).toEqual([]);
-  });
-
-  it("ignores a merged legacy upgrade PR without a maintenance block", async () => {
-    const space = await workspace("legacy-merged", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    const legacy = { ...mergedPull("0.6.0"), body: "legacy manual upgrade" };
-    await writeScenario(space, { api: healthyApi({ [PULLS_PATH]: { body: [legacy] } }) });
-    const result = await tick(space);
-    expect(result.decision).toBe("no-work");
-    expect(await dispatches(space)).toEqual([]);
-  });
-  it("fails closed on malformed maintenance marker ordering", async () => {
-    const space = await workspace("malformed-marker", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    const legacy = { ...mergedPull("0.6.0"), body: `<!-- /omp-maintenance -->\n${maintenanceBody("0.6.0")}` };
-    await writeScenario(space, { api: healthyApi({ [PULLS_PATH]: { body: [legacy] } }) });
-    const result = await tick(space);
-    expect(result.decision).toBe("maintenance-pr-marker-ambiguous");
-    expect(result.code).toBe(1);
-    expect(await dispatches(space)).toEqual([]);
-  });
-  it("rejects a merged candidate with both markers case-altered", async () => {
-    const space = await workspace("case-altered-marker", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    const legacy = { ...mergedPull("0.6.0"), body: maintenanceBody("0.6.0").replaceAll("omp-maintenance", "OMP-MAINTENANCE") };
-    await writeScenario(space, { api: healthyApi({ [PULLS_PATH]: { body: [legacy] } }) });
-    const result = await tick(space);
-    expect(result.decision).toBe("maintenance-pr-marker-ambiguous");
-    expect(result.code).toBe(1);
-    expect(await dispatches(space)).toEqual([]);
-  });
-  it("rejects a merged candidate with an invalid maintenance payload", async () => {
-    const space = await workspace("invalid-maintenance-payload", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    const candidate = { ...mergedPull("0.6.0"), body: "<!-- omp-maintenance:v1 -->\n{broken\n<!-- /omp-maintenance -->" };
-    await writeScenario(space, { api: healthyApi({ [PULLS_PATH]: { body: [candidate] } }) });
-    const result = await tick(space);
-    expect(result.decision).toBe("maintenance-pr-payload-invalid");
-    expect(result.code).toBe(1);
-    expect(await dispatches(space)).toEqual([]);
-  });
-  it("rejects a marker-free merged upgrade PR from a foreign fork", async () => {
-    const space = await workspace("foreign-legacy-fork", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    const legacy = { ...mergedPull("0.6.0"), body: "legacy manual upgrade", head: { ...mergedPull("0.6.0").head, repo: { full_name: "foreign/repository" } } };
-    await writeScenario(space, { api: healthyApi({ [PULLS_PATH]: { body: [legacy] } }) });
-    const result = await tick(space);
-    expect(result.decision).toBe("maintenance-pr-ownership-conflict");
-    expect(result.code).toBe(1);
-    expect(await dispatches(space)).toEqual([]);
-  });
-  it("dispatches for an open candidate before checking its release tag", async () => {
-    const space = await workspace("open-candidate", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    await writeScenario(space, {
-      api: healthyApi({
-        [PULLS_PATH]: { body: [{ ...mergedPull("0.6.0"), state: "open", merged_at: null }] },
-        [releasePath("0.6.0")]: { body: publishedRelease("0.6.0") },
-      }),
-    });
-    const result = await tick(space);
-    expect(result.decision).toBe("dispatched");
-    expect(result.payload.reason).toBe("owned-candidate-pending");
-    expect(await dispatches(space)).toEqual([["workflow", "run", WORKFLOW, "--repo", REPOSITORY, "--ref", "main"]]);
-  });
-
-  it("resumes a merged but unpublished candidate even when the pin already equals latest", async () => {
-    const space = await workspace("merged-unreleased", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    await writeScenario(space, {
-      api: healthyApi({ [PULLS_PATH]: { body: [mergedPull("0.6.0")] }, [releasePath("0.6.0")]: { status: 404 } }),
-    });
-    const result = await tick(space);
-    expect(result.decision).toBe("dispatched");
-    expect(result.payload.reason).toBe("owned-candidate-pending");
-    expect(await dispatches(space)).toHaveLength(1);
-
-    const released = await workspace("merged-released", false);
-    await writeScenario(released, {
-      api: healthyApi({ [PULLS_PATH]: { body: [mergedPull("0.6.0")] }, [releasePath("0.6.0")]: { body: publishedRelease("0.6.0") } }),
-    });
-    const releasedResult = await tick(released);
-    expect(releasedResult.decision).toBe("no-work");
-    expect(await dispatches(released)).toEqual([]);
-  });
-
-  it("treats a draft release as unfinished and a foreign upgrade branch as a conflict", async () => {
-    const space = await workspace("draft-release", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    await writeScenario(space, {
-      api: healthyApi({
-        [PULLS_PATH]: { body: [mergedPull("0.6.0")] },
-        [releasePath("0.6.0")]: { body: { tag_name: "v0.6.0", draft: true, published_at: null } },
-      }),
-    });
-    expect((await tick(space)).decision).toBe("dispatched");
-
-    const foreign = await workspace("foreign-pr", false);
-    const pull = mergedPull("0.6.0");
-    await writeScenario(foreign, {
-      api: healthyApi({ [PULLS_PATH]: { body: [{ ...pull, user: { login: "someone-else", type: "User" } }] }, [releasePath("0.6.0")]: { status: 404 } }),
-    });
-    const foreignResult = await tick(foreign);
-    expect(foreignResult.decision).toBe("maintenance-pr-ownership-conflict");
-    expect(foreignResult.code).toBe(1);
-    expect(await dispatches(foreign)).toEqual([]);
-  });
-
-  it("fails closed on registry and GitHub read errors instead of reporting no-work", async () => {
-    const registry = await workspace("registry-error", false);
-    registryMode = { status: 500, packument: {} };
-    await writeScenario(registry, { api: healthyApi() });
-    const registryResult = await tick(registry);
-    expect(registryResult.decision).toBe("registry-unavailable:500");
-    expect(registryResult.code).toBe(1);
-    expect(await dispatches(registry)).toEqual([]);
-
-    const pulls = await workspace("pulls-error", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    await writeScenario(pulls, { api: healthyApi({ [PULLS_PATH]: { status: 403 } }) });
-    const pullsResult = await tick(pulls);
-    expect(pullsResult.decision).toBe("read-failed:403");
-    expect(pullsResult.code).toBe(1);
-    expect(await dispatches(pulls)).toEqual([]);
-  });
-
-  it("reports a hung GitHub read as github-command-timeout instead of a missing release", async () => {
-    const space = await workspace("command-timeout-read", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    const pidFile = join(space.root, "hung-read.pid");
-    await writeScenario(space, {
-      api: healthyApi({ [PULLS_PATH]: { body: [mergedPull("0.6.0")] } }),
-      hang: { command: "api", path: releasePath("0.6.0"), seconds: 75, pidFile },
-    });
-    const started = Date.now();
-    const result = await tick(space);
-    const elapsed = Date.now() - started;
-    expect(result.decision).toBe("github-command-timeout");
-    expect(result.code).toBe(1);
-    expect(elapsed).toBeGreaterThanOrEqual(29_000);
-    expect(elapsed).toBeLessThan(65_000);
-    expect(await dispatches(space)).toEqual([]);
-    expect(processAlive(await fixturePid(pidFile))).toBe(false);
-  });
-
-  it("treats a hung dispatch as uncertain and never sends a second request", async () => {
-    const space = await workspace("command-timeout-dispatch", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    const pidFile = join(space.root, "hung-dispatch.pid");
-    await writeScenario(space, { api: healthyApi(), hang: { command: "workflow", seconds: 75, pidFile } });
-    const started = Date.now();
-    const first = await tick(space);
-    const elapsed = Date.now() - started;
-    expect(first.decision).toBe("dispatch-uncertain");
-    expect(first.code).toBe(1);
-    expect(elapsed).toBeGreaterThanOrEqual(29_000);
-    expect(elapsed).toBeLessThan(65_000);
-    expect(await dispatches(space)).toHaveLength(1);
-    const state = JSON.parse(await readFile(join(space.watchRoot, "state.json"), "utf8")) as Record<string, unknown>;
-    expect(typeof state.lastIntentAt).toBe("string");
-    expect(state.lastDispatchAt).toBeNull();
-    expect(processAlive(await fixturePid(pidFile))).toBe(false);
-
-    const second = await tick(space);
-    expect(second.decision).toBe("cooldown");
-    expect(second.payload.reason).toBe("recent-intent");
-    expect(await dispatches(space)).toHaveLength(1);
-  });
-
-  it("fails closed when the hung outcome download times out instead of dispatching", async () => {
-    const space = await workspace("command-timeout-outcome", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    const pidFile = join(space.root, "hung-outcome.pid");
-    const childPidFile = `${pidFile}.child`;
-    const grandchildPidFile = `${pidFile}.grandchild`;
-    const ownedPids = new Set<number>();
-    let passed = false;
+const controller = String.raw`
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+const { env } = process;
+const root = dirname(env.LOCALAPPDATA);
+const mode = readFileSync(join(root, 'mode'), 'utf8');
+const args = process.argv.slice(2);
+appendFileSync(join(root, 'calls'), JSON.stringify({
+  args, cwd: process.cwd(), sha: env.OMP_LOCAL_ACCEPTED_SHA, scanner: env.OMP_LOCAL_GITLEAKS,
+  key: env.MAINTENANCE_API_KEY === 'fixture-private-value', model: !!env.MAINTENANCE_MODEL,
+  hasKey: 'MAINTENANCE_API_KEY' in env,
+  url: !!env.MAINTENANCE_BASE_URL, path: env.PATH ?? env.Path, dotenv: env.UNTRUSTED_DOTENV,
+  token: !!env.GH_TOKEN || !!env.GITHUB_TOKEN || !!env.OPENAI_API_KEY || !!env.EXTRA_CREDENTIAL,
+}) + '\n');
+// Exercise Windows process-tree termination, not a JS timer. The upper bound protects a failed harness.
+if (mode === 'hang') Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+if (mode === 'replace') {
+  const snapshot = process.cwd();
+  const generation = dirname(snapshot);
+  const trusted = join(env.LOCALAPPDATA, 'omp-settings-ru', 'maintenance', 'trusted');
+  if (dirname(generation) !== trusted || snapshot !== join(generation, 'snapshot')) throw Error('not a fixture snapshot');
+  const attempts = {};
+  for (const file of ['scripts/maintenance-local.ts', 'src/source.ts', '../config.json']) {
     try {
-      await writeFile(join(space.fixture, "tree-child.ps1"), TREE_CHILD);
-      await writeFile(join(space.fixture, "tree-grandchild.ps1"), TREE_GRANDCHILD);
-      await writeScenario(space, {
-        api: healthyApi({
-          [RUNS_PATH]: { body: { total_count: 1, workflow_runs: [completedRunOnBase(40935638545, hoursAgo(3))] } },
-        }),
-        hang: { command: "run", seconds: 75, pidFile, tree: true },
-      });
-      const started = Date.now();
-      const result = await tick(space);
-      const elapsed = Date.now() - started;
-      for (const file of [pidFile, childPidFile, grandchildPidFile]) ownedPids.add(await fixturePid(file));
-      expect(result.decision).toBe("github-command-timeout");
-      expect(result.code).toBe(1);
-      expect(elapsed).toBeGreaterThanOrEqual(29_000);
-      expect(elapsed).toBeLessThan(65_000);
-      expect(await dispatches(space)).toEqual([]);
-      const state = JSON.parse(await readFile(join(space.watchRoot, "state.json"), "utf8")) as Record<string, unknown>;
-      expect(state.decision).toBe("github-command-timeout");
-      expect(state.lastError).toBe("github-command-timeout");
-      for (const pid of ownedPids) expect(processGone(pid)).toBe(true);
-      passed = true;
+      writeFileSync(join(snapshot, file), 'replacement');
+      attempts[file] = 'replaced';
+    } catch (error) {
+      attempts[file] = error.code;
     }
-    finally {
-      if (!passed) {
-        for (const file of [pidFile, childPidFile, grandchildPidFile]) {
-          try { ownedPids.add(await fixturePid(file)); } catch { }
+  }
+  writeFileSync(join(root, 'replace-attempts.json'), JSON.stringify(attempts));
+}
+if (args.includes('--apply')) {
+  writeFileSync(join(args[args.indexOf('--state-dir') + 1], 'local-state.json'), JSON.stringify({
+    schemaVersion: 1, baseSha: 'b'.repeat(40), version: '1.2.3', stage: 'verify', failures: 1,
+    private: 'fixture-private-value', reason: 'ghp_not_for_the_log',
+  }));
+}
+console.error('fixture-private-value'.repeat(8192));
+console.log('intermediate fixture-private-value');
+const decision = ['paused', 'busy', 'cooldown', 'resume', 'prepare', 'recover', 'blocked'].includes(mode)
+  ? mode : mode === 'refuse' ? 'blocked' : 'no-work';
+console.log(JSON.stringify({ decision,
+  baseSha: 'b'.repeat(40), version: '1.2.3', candidateVersion: '19.9.1', headSha: 'c'.repeat(40),
+  reason: mode === 'refuse' ? 'model-http-402' : 'ghp_not_for_the_log',
+  arbitrary: 'fixture-private-value' }));
+if (mode === 'bad') console.log('not json fixture-private-value');
+if (mode === 'refuse') process.exit(1);
+if (mode === 'failed-no-work') process.exit(7);
+`;
+
+// All scheduler commands are intercepted, including the read side of -Status and post-registration
+// checks. Only the exact root task is writable. An unrelated task with the same leaf always exists.
+const driver = String.raw`
+$ErrorActionPreference = 'Stop'
+Import-Module Microsoft.PowerShell.Management, Microsoft.PowerShell.Utility
+$PSModuleAutoLoadingPreference = 'None'
+$taskFile = Join-Path $env:FIXTURE 'task.json'
+[IO.File]::WriteAllText((Join-Path $env:FIXTURE 'mode'), [string]$env:MODE)
+$global:task = $null
+if ([IO.File]::Exists($taskFile)) { $global:task = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($taskFile)) }
+function Get-ScheduledTask {
+    param($TaskPath, $TaskName)
+    [pscustomobject]@{ TaskPath = '\other\'; TaskName = 'omp-settings-ru-upstream-watch' }
+    if ($null -ne $global:task) { $global:task }
+}
+function Get-ScheduledTaskInfo {
+    param($TaskPath, $TaskName)
+    if ($TaskPath -ne '\' -or $TaskName -ne 'omp-settings-ru-upstream-watch') { throw 'foreign-read' }
+    [pscustomobject]@{ LastRunTime = 'previous'; LastTaskResult = 1; NextRunTime = 'next' }
+}
+function New-ScheduledTaskAction {
+    param($Execute, $Argument)
+    [pscustomobject]@{ Execute = $Execute; Arguments = $Argument; WorkingDirectory = $null }
+}
+function New-ScheduledTaskPrincipal {
+    param($UserId, $LogonType, $RunLevel)
+    [pscustomobject]@{ UserId = $UserId; LogonType = $LogonType; RunLevel = $RunLevel }
+}
+function New-ScheduledTaskTrigger {
+    param([switch]$Once, $At, $RepetitionInterval)
+    if (-not $Once -or -not $At) { throw 'invalid-trigger' }
+    [pscustomobject]@{ minutes = $RepetitionInterval.TotalMinutes }
+}
+function New-ScheduledTaskSettingsSet {
+    param($MultipleInstances, $ExecutionTimeLimit, [switch]$StartWhenAvailable, [switch]$AllowStartIfOnBatteries,
+          [switch]$DontStopIfGoingOnBatteries, [switch]$WakeToRun)
+    [pscustomobject]@{ instances = $MultipleInstances; hours = $ExecutionTimeLimit.TotalHours;
+        start = [bool]$StartWhenAvailable; wake = [bool]$WakeToRun }
+}
+function Register-ScheduledTask {
+    param($TaskName, $TaskPath, $Action, $Principal, $Description, $Trigger, $Settings, [switch]$Force)
+    if ($TaskPath -ne '\' -or $TaskName -ne 'omp-settings-ru-upstream-watch') { throw 'foreign-register' }
+    if ($Force -ne ($null -ne $global:task)) { throw 'unsafe-replace' }
+    $global:task = [pscustomobject]@{ TaskPath = $TaskPath; TaskName = $TaskName; Actions = @($Action);
+        Principal = $Principal; Description = $Description; Trigger = $Trigger; Settings = $Settings; State = 'Ready' }
+    [IO.File]::WriteAllText($taskFile, (ConvertTo-Json -InputObject $global:task -Depth 5))
+}
+function Unregister-ScheduledTask {
+    param($TaskName, $TaskPath, [switch]$Confirm)
+    if ($TaskPath -ne '\' -or $TaskName -ne 'omp-settings-ru-upstream-watch') { throw 'foreign-unregister' }
+    [IO.File]::Delete($taskFile)
+    $global:task = $null
+}
+$options = @{}
+foreach ($flag in ($env:FLAGS -split ',')) { if ($flag) { $options[$flag] = $true } }
+if ($env:INSTALLER -eq 'yes') {
+    . (Join-Path $env:SOURCE 'scripts\install-maintenance-watch.ps1')
+    function Invoke-SetupCommand {
+        param([string]$File, [string]$Arguments, [string]$Directory)
+        $text = ''
+        $code = 0
+        switch ([IO.Path]::GetFileName($File)) {
+            'gh.exe' {
+                if ($Arguments.StartsWith('auth status --hostname github.com --active --no-refresh --json hosts --jq ') -and $Arguments -notmatch 'show-token') {
+                    $account = @{ login = 'narimanisakhanov-creator'; active = $true; state = 'success'; tokenSource = 'keyring' }
+                    $accounts = @($account)
+                    switch ($env:MODE) {
+                        'no-auth' { $code = 1 }
+                        'empty' { $accounts = @() }
+                        'file' { $account.tokenSource = 'hosts.yml' }
+                        'inactive' { $account.active = $false }
+                        'unknown' { $account.Remove('tokenSource') }
+                        'other-login' { $account.login = 'other' }
+                        'invalid' { $account.state = 'error' }
+                        'ambiguous' { $accounts += $account }
+                    }
+                    $text = ConvertTo-Json -InputObject @{ accounts = $accounts } -Depth 3
+                }
+                elseif ($Arguments -eq 'api --hostname github.com repos/narimanisakhanov-creator/omp-settings-ru/git/ref/heads/main --jq .object.sha') {
+                    $text = 'a' * 40
+                    if ($env:MODE -eq 'remote-moved') { $text = 'd' * 40 }
+                } else { throw 'unexpected-remote-command' }
+            }
+            'git.exe' {
+                if ($Arguments -match 'symbolic-ref') { $text = 'main'; if ($env:MODE -eq 'branch') { $text = 'fix/local' } }
+                elseif ($Arguments -match 'rev-parse --show-toplevel') { $text = $env:SOURCE }
+                elseif ($Arguments -match 'rev-parse --verify HEAD') { $text = 'a' * 40 }
+                elseif ($Arguments -match 'status --porcelain') { if ($env:MODE -eq 'dirty') { $text = ' M scripts/controller.ts' } }
+                elseif ($Arguments -match 'ls-tree -r') { $text = [IO.File]::ReadAllText((Join-Path $env:FIXTURE 'tree')) }
+                else { throw 'unexpected-git-command' }
+            }
+            'powershell.exe' {
+                if ($Arguments -notmatch ' -Status$') { throw 'unexpected-self-test' }
+                $text = ConvertTo-Json -InputObject @{ root = [IO.Path]::Combine($env:LOCALAPPDATA, 'omp-settings-ru', 'maintenance') }
+            }
+            default { throw 'unexpected-setup-command' }
         }
-        stopOwnedPids([...ownedPids]);
-      }
+        [pscustomobject]@{ Code = $code; Stdout = $text }
     }
-  });
+    if ($env:ORCA_INSTALL_ID) { $options['InstallationId'] = $env:ORCA_INSTALL_ID }
+    Invoke-Installer @options -GitleaksPath $env:SCANNER
+} elseif ($env:ORCA_BODY) {
+    & ([scriptblock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($env:ORCA_BODY))))
+} elseif ($env:MODE -eq 'scheduled') {
+    # Run the real action inside this script's scheduler boundary, not the machine's scheduler.
+    if ($global:task.Actions[0].Arguments -cnotmatch '\A-NoProfile -NonInteractive -WindowStyle Hidden -Command "([^"]+)"\z') { throw 'bad-action' }
+    & ([scriptblock]::Create($Matches[1]))
+} elseif ($env:MODE -eq 'hang') {
+    . $env:WATCHER @options
+    $script:ControllerTimeoutMs = 1800
+    Invoke-Watch
+} else {
+    & $env:WATCHER @options
+    exit $LASTEXITCODE
+}
+`;
 
-  it("never sends a second dispatch after an uncertain first attempt", async () => {
-    const space = await workspace("uncertain", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(space, { api: healthyApi(), dispatch: { exit: 1, stdout: "connection reset by peer" } });
-    const first = await tick(space);
-    expect(first.decision).toBe("dispatch-uncertain");
-    expect(first.code).toBe(1);
-    expect(await dispatches(space)).toHaveLength(1);
-    const state = JSON.parse(await readFile(join(space.watchRoot, "state.json"), "utf8")) as Record<string, unknown>;
-    expect(typeof state.lastIntentAt).toBe("string");
-    expect(state.lastDispatchAt).toBeNull();
-
-    const second = await tick(space);
-    expect(second.decision).toBe("cooldown");
-    expect(second.payload.reason).toBe("recent-intent");
-    expect(await dispatches(space)).toHaveLength(1);
-  });
-
-  it("honours the cooldown for a run started within the last hour", async () => {
-    const space = await workspace("cooldown", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    const created = new Date(Date.now() - 5 * 60 * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
-    await writeScenario(space, {
-      api: healthyApi({ [RUNS_PATH]: { body: { total_count: 1, workflow_runs: [{ id: 9, status: "completed", created_at: created }] } } }),
-    });
-    const result = await tick(space);
-    expect(result.decision).toBe("cooldown");
-    expect(result.payload.reason).toBe("recent-run");
-    expect(await dispatches(space)).toEqual([]);
-  });
-
-   it("waits for the absolute macOS deadline even after the run cooldown expires", async () => {
-     const space = await workspace("capacity-wait", false);
-     await capacityScenario(space, hoursAgo(2), Date.now() + 600_000, { outcome: { stage: "publish" } });
-     const result = await tick(space);
-     expect(result.decision).toBe("cooldown");
-     expect(result.payload.reason).toBe("macos-capacity-cooldown");
-     expect(await dispatches(space)).toEqual([]);
-   });
-
-   it("dispatches once at macOS expiry despite the processed run and its slightly later POST acknowledgement", async () => {
-     const space = await workspace("capacity-expired", false);
-     const created = hoursAgo(0.5);
-     await capacityScenario(space, created, Date.now() - 60_000);
-     await writeFile(join(space.watchRoot, "state.json"), JSON.stringify({
-       schemaVersion: 1, baseSha: BASE, lastIntentAt: new Date(Date.parse(created) - 1000).toISOString(),
-       lastDispatchAt: new Date(Date.parse(created) + 1000).toISOString(),
-     }));
-     expect((await tick(space)).decision).toBe("dispatched");
-     expect((await tick(space)).payload.reason).toBe("recent-intent");
-     expect(await dispatches(space)).toEqual([["workflow", "run", "upstream-tick.yml", "--repo", REPOSITORY, "--ref", "main"]]);
-   });
-
-   for (const variant of ["exact", "wrong-retry-sha", "missing-retry-sha", "wrong-merge", "wrong-origin", "newer-main", "open"] as const) {
-     it(`binds post-merge capacity recovery to the unpublished main commit: ${variant}`, async () => {
-       const space = await workspace(`capacity-merge-${variant}`, false);
-       const prior = "d".repeat(40);
-       const pull = mergedPull("0.6.0");
-       await capacityScenario(space, hoursAgo(0.5), Date.now() - 60_000, {
-         ...(variant === "open" ? {} : { pull: {
-           ...pull, body: pull.body.replace(BASE, prior), merge_commit_sha: variant === "wrong-merge" ? prior : BASE,
-         } }),
-         run: { head_sha: prior },
-         otherRun: variant === "newer-main" ? completedRunOnBase(40935638547, hoursAgo(0.25))
-           : { ...completedRunOnBase(40935638545, hoursAgo(0.75)), head_sha: prior },
-         outcome: {
-           stage: "publish", baseSha: variant === "wrong-origin" ? BASE : prior,
-           ...(variant === "missing-retry-sha" ? {} : { retrySha: variant === "wrong-retry-sha" ? prior : BASE }),
-         },
-       });
-       const result = await tick(space);
-       expect(result.decision).toBe(variant === "exact" ? "dispatched" : "cooldown");
-       expect(await dispatches(space)).toEqual(variant === "exact" ? [["workflow", "run", "upstream-tick.yml", "--repo", REPOSITORY, "--ref", "main"]] : []);
-     });
-   }
-   it("does not consume a later dispatch as the deferred run's acknowledgement", async () => {
-     const space = await workspace("capacity-newer-dispatch", false);
-     const created = hoursAgo(0.5);
-     await capacityScenario(space, created, Date.now() - 60_000);
-     await writeFile(join(space.watchRoot, "state.json"), JSON.stringify({
-       schemaVersion: 1, baseSha: BASE, lastIntentAt: created, lastDispatchAt: hoursAgo(0.25),
-     }));
-     expect((await tick(space)).payload.reason).toBe("recent-dispatch");
-     expect(await dispatches(space)).toEqual([]);
-   });
-   for (const field of ["lastIntentAt", "lastDispatchAt"]) it(`keeps a new ${field} after the deferred run`, async () => {
-     const space = await workspace(`capacity-${field}`, false);
-     const created = hoursAgo(0.5);
-     await capacityScenario(space, created, Date.now() - 60_000);
-     await writeFile(join(space.watchRoot, "state.json"), JSON.stringify({
-       schemaVersion: 1, baseSha: BASE, [field]: new Date(Date.parse(created) + 1000).toISOString(),
-     }));
-     const result = await tick(space);
-     expect(result.payload.reason).toBe(field === "lastIntentAt" ? "recent-intent" : "recent-dispatch");
-     expect(await dispatches(space)).toEqual([]);
-   });
-
-   for (const [label, retryAt, options] of [
-     ["legacy", undefined, {}], ["string", String(Date.now() - 60_000), {}],
-     ["wrong-base", Date.now() - 60_000, { outcome: { baseSha: "c".repeat(40) } }],
-     ["failed", Date.now() - 60_000, { run: { conclusion: "failure" } }],
-     ["wrong-branch", Date.now() - 60_000, { run: { head_branch: "other" } }],
-     ["another-candidate", Date.now() - 60_000, { outcome: { candidateVersion: "18.13.4" } }],
-     ["missing-attempt", Date.now() - 60_000, { run: { run_attempt: undefined } }],
-     ["no-candidate", Date.now() - 60_000, { pending: false }],
-   ] as const) it(`preserves normal cooldown for ${label} capacity evidence`, async () => {
-     const space = await workspace(`capacity-${label}`, false);
-     await capacityScenario(space, hoursAgo(0.5), retryAt, options);
-     expect((await tick(space)).payload.reason).toBe("recent-run");
-     expect(await dispatches(space)).toEqual([]);
-   });
-  it("stops dispatching while the last run on this base reports a nonretryable block", async () => {
-    const space = await workspace("durable-block", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(space, {
-      api: healthyApi({
-        [RUNS_PATH]: { body: { total_count: 1, workflow_runs: [completedRunOnBase(40935638542, hoursAgo(3))] } },
-      }),
-      outcome: { artifact: true, content: blockedOutcome("catalog-description-source-mismatch:tui.mouse", false) },
-    });
-    const result = await tick(space);
-    expect(result.decision).toBe("blocked");
-    expect(result.code).toBe(0);
-    expect(result.payload.reason).toBe("outcome-blocked:catalog-description-source-mismatch:tui.mouse");
-    expect(await dispatches(space)).toEqual([]);
-    const downloaded = (await calls(space)).filter(args => args[0] === "run" && args[1] === "download");
-    expect(downloaded).toHaveLength(1);
-    expect(downloaded[0]).toContain("maintenance-outcome-40935638542-1");
-    const directory = downloaded[0]![downloaded[0]!.indexOf("--dir") + 1]!;
-    expect(existsSync(directory)).toBe(false);
-    const log = JSON.parse((await readFile(join(space.watchRoot, "watch.log"), "utf8")).trim()) as Record<string, unknown>;
-    expect(log.decision).toBe("blocked");
-    expect(log.reason).toBe("outcome-blocked:catalog-description-source-mismatch:tui.mouse");
-  });
-
-  it("keeps dispatching when the outcome artifact cannot be read", async () => {
-    const space = await workspace("durable-fail-open", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(space, {
-      api: healthyApi({
-        [RUNS_PATH]: { body: { total_count: 1, workflow_runs: [completedRunOnBase(40935638543, hoursAgo(3))] } },
-      }),
-      outcome: { artifact: false },
-    });
-    const result = await tick(space);
-    expect(result.decision).toBe("dispatched");
-    expect(result.payload.reason).toBe("support-window-mismatch");
-    expect(await dispatches(space)).toHaveLength(1);
-  });
-
-  it("dispatches again when the recorded block is retryable", async () => {
-    const space = await workspace("durable-retryable", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(space, {
-      api: healthyApi({
-        [RUNS_PATH]: { body: { total_count: 1, workflow_runs: [completedRunOnBase(40935638544, hoursAgo(3))] } },
-      }),
-      outcome: { artifact: true, content: blockedOutcome("github-http-503", true) },
-    });
-    const result = await tick(space);
-    expect(result.decision).toBe("dispatched");
-    expect(result.payload.reason).toBe("support-window-mismatch");
-    expect(await dispatches(space)).toHaveLength(1);
-  });
-
-  for (const legacy of [false, true]) it(`retries a ${legacy ? "legacy" : "recorded"} HTTP 402 on the next eligible tick`, async () => {
-    const space = await workspace(`balance-retry-${legacy}`, false);
-    const reason = "model-http-402";
-    const outcome = outcomeFromJobs({
-      baseSha: BASE,
-      candidateVersion: "18.13.4",
-      mode: "prepare",
-      ordinaryFailures: 0,
-      discover: { result: "success" },
-      translate: { result: "failure", reason, retryable: String(classifyOutcomeReason(reason, "translate")) },
-    });
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(space, {
-      api: healthyApi({
-        [RUNS_PATH]: { body: { total_count: 1, workflow_runs: [completedRunOnBase(40935638545, hoursAgo(3))] } },
-      }),
-      outcome: { artifact: true, content: JSON.stringify(legacy ? { ...outcome, retryable: false, ordinaryFailures: undefined } : outcome) },
-    });
-    const result = await tick(space);
-    expect(result.decision).toBe("dispatched");
-    expect(await dispatches(space)).toHaveLength(1);
-  });
-
-  it("refuses the hosted maintenance token", async () => {
-    const space = await workspace("token", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    await writeScenario(space, { api: healthyApi() });
-    const result = await tick(space, [], { MAINTENANCE_GH_TOKEN: "ghp_example" });
-    expect(result.decision).toBe("maintenance-token-forbidden");
-    expect(result.code).toBe(1);
-    expect(await calls(space)).toEqual([]);
-  });
-
-  it("performs no write at all in dry-run mode", async () => {
-    const space = await workspace("dry-run", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(space, { api: healthyApi() });
-    const before = await readFile(join(space.watchRoot, "config.json"), "utf8");
-    const result = await tick(space, ["-DryRun"]);
-    expect(result.decision).toBe("dispatch");
-    expect(result.code).toBe(0);
-    expect(result.payload.dispatched).toBe(false);
-    expect(await dispatches(space)).toEqual([]);
-    expect(existsSync(join(space.watchRoot, "state.json"))).toBe(false);
-    expect(existsSync(join(space.watchRoot, "watch.log"))).toBe(false);
-    expect(await readFile(join(space.watchRoot, "config.json"), "utf8")).toBe(before);
-  });
-
-  it("reports busy while another tick holds the named mutex", async () => {
-    const space = await workspace("busy", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(space, { api: healthyApi() });
-    const release = join(space.root, "release.txt");
-    const name = await mutexName(space);
-    const { child, seen } = await holdMutex(name, release, space.root);
-    try {
-      // A holder that could not take the mutex proves nothing, so say so instead of flaking.
-      expect(seen).toContain("ready");
-      const result = await tick(space);
-      expect(result.decision).toBe("busy");
-      expect(result.code).toBe(0);
-      expect(await calls(space)).toEqual([]);
-    } finally {
-      await releaseHolder(child, release);
-    }
-  });
-
-  it("does not let one root block a tick of another root", async () => {
-    const held = await workspace("mutex-held", false);
-    const other = await workspace("mutex-other", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.2", "18.13.3", "18.13.4"], "18.13.4") };
-    await writeScenario(held, { api: healthyApi() });
-    await writeScenario(other, { api: healthyApi() });
-    const release = join(held.root, "release.txt");
-    const heldName = await mutexName(held);
-    // Distinct roots must map to distinct mutexes, otherwise the rest of the case proves nothing.
-    expect(heldName).not.toBe(await mutexName(other));
-    const { child, seen } = await holdMutex(heldName, release, held.root);
-    try {
-      expect(seen).toContain("ready");
-      const blocked = await tick(held);
-      expect(blocked.decision).toBe("busy");
-      expect(blocked.code).toBe(0);
-      const free = await tick(other);
-      expect(free.decision).toBe("dispatched");
-      expect(free.code).toBe(0);
-      expect(await dispatches(other)).toHaveLength(1);
-      expect(await dispatches(held)).toEqual([]);
-    } finally {
-      await releaseHolder(child, release);
-    }
-  });
-
-  it("rotates the diagnostic log and keeps exactly one backup", async () => {
-    const space = await workspace("log-rotation", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    await writeScenario(space, { api: healthyApi() });
-    await writeFile(join(space.watchRoot, "watch.log"), "x".repeat(1024 * 1024));
-    const result = await tick(space);
-    expect(result.decision).toBe("no-work");
-    expect((await stat(join(space.watchRoot, "watch.log.1"))).size).toBe(1024 * 1024);
-    const current = (await readFile(join(space.watchRoot, "watch.log"), "utf8")).trim().split("\n");
-    expect(current).toHaveLength(1);
-    expect(JSON.parse(current[0]!)).toMatchObject({ decision: "no-work" });
-  });
-
-  it("prints local status without any network call", async () => {
-    const space = await workspace("status", false);
-    const result = await tick(space, ["-Status"]);
-    expect(result.code).toBe(0);
-    expect(typeof result.payload.installed).toBe("boolean");
-    expect(result.payload.config).toBe(true);
-    expect(result.payload.watcher).toBe(false);
-    expect(await calls(space)).toEqual([]);
-  });
-
-  it("replaces an unreadable state file and records that it was invalid", async () => {
-    const space = await workspace("state-corrupt", false);
-    registryMode = { status: 200, packument: stablePackument(["18.13.1", "18.13.2", "18.13.3"], "18.13.3") };
-    await writeScenario(space, { api: healthyApi() });
-    await writeFile(join(space.watchRoot, "state.json"), "{ not json");
-    const result = await tick(space);
-    expect(result.decision).toBe("no-work");
-    const state = JSON.parse(await readFile(join(space.watchRoot, "state.json"), "utf8")) as Record<string, unknown>;
-    expect(state.schemaVersion).toBe(1);
-    const log = JSON.parse((await readFile(join(space.watchRoot, "watch.log"), "utf8")).trim()) as Record<string, unknown>;
-    expect(log.stateInvalid).toBe(true);
-  });
-});
-
-describe("watcher selector parity with the TypeScript window", () => {
-  it("selects the same three stable versions for every shared fixture case", async () => {
-    const space = await workspace("selector", false);
-    const driver = join(space.root, "driver.ps1");
-    await writeFile(
-      driver,
-      [
-        "param([string]$Watcher, [string]$Fixture)",
-        "Set-StrictMode -Version Latest",
-        "$ErrorActionPreference = 'Stop'",
-        "try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }",
-        ". $Watcher",
-        "$data = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($Fixture))",
-        "$results = @()",
-        "foreach ($case in $data.cases) {",
-        "    $window = @()",
-        "    $failure = $null",
-        "    try { $window = @(Select-StableWindow -Packument $case.packument) }",
-        "    catch { $failure = [string]$_.Exception.Message }",
-        "    $results += [pscustomobject]@{ name = [string]$case.name; window = @($window); error = $failure }",
-        "}",
-        "Write-Output (ConvertTo-Json -InputObject @($results) -Depth 6 -Compress)",
-      ].join("\n"),
-    );
-    const child = Bun.spawnSync([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", driver, WATCHER, WINDOW_FIXTURE], {
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 120_000,
-    });
-    expect(child.stderr.toString()).toBe("");
-    const actual = JSON.parse(child.stdout.toString().trim()) as { name: string; window: string[]; error: string | null }[];
-    const fixture = JSON.parse(await readFile(WINDOW_FIXTURE, "utf8")) as { cases: { name: string; window?: string[]; error?: string }[] };
-    expect(actual).toHaveLength(fixture.cases.length);
-    for (const [index, expected] of fixture.cases.entries()) {
-      const observed = actual[index]!;
-      expect(observed.name).toBe(expected.name);
-      if (expected.error) {
-        expect(observed.error ?? "").toStartWith(expected.error);
-        expect(observed.window).toEqual([]);
-      } else {
-        expect(observed.error).toBeNull();
-        expect(observed.window).toEqual(expected.window!);
-      }
-    }
-  });
-});
-
-describe("installer boundaries", () => {
-  async function runInstaller(space: InstallerWorkspace, args: readonly string[], scenario: Scenario) {
-    await writeScenario(space, scenario);
-    const child = Bun.spawn([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", space.installer, ...args], {
-      env: { ...process.env, LOCALAPPDATA: space.localAppData, OMP_WATCH_FIXTURE: space.fixture },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    return { code, payload: lastJsonLine(stdout), stderr };
+async function workspace() {
+  // Keep the installed generation within Windows PowerShell 5.1's MAX_PATH in nested gate homes.
+  const root = await mkdtemp(join(await realpath(tmpdir()), "Т "));
+  temporary.push(root);
+  const source = join(root, "checkout");
+  const tools = join(root, "verified tools");
+  const local = join(root, "L");
+  const runtime = join(local, "omp-settings-ru", "maintenance");
+  const scanner = join(root, "scanner", "gitleaks.exe");
+  const scripts = join(import.meta.dir, "..", "scripts");
+  const files: Record<string, string> = {
+    "scripts/maintenance-watch.ps1": await readFile(join(scripts, "maintenance-watch.ps1"), "utf8"),
+    "scripts/install-maintenance-watch.ps1": await readFile(join(scripts, "install-maintenance-watch.ps1"), "utf8"),
+    "scripts/maintenance-local.ts": controller,
+    "src/source.ts": "export const fixture = 1;\n",
+    "docs/glossary.md": "fixture\n",
+    "package.json": JSON.stringify({ name: "omp-settings-ru", repository: { url: "git+https://github.com/narimanisakhanov-creator/omp-settings-ru.git" } }),
+    "maintenance.config.json": "{}\n", "bun.lock": "{}\n", "tsconfig.json": "{}\n",
+    "test/fixtures/host-snapshots/supported-hosts.json": "{}\n",
+  };
+  const tree = [];
+  for (const [file, contents] of Object.entries(files)) {
+    const path = join(source, file);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, contents);
+    const oid = createHash("sha1").update(`blob ${Buffer.byteLength(contents)}\0`).update(contents).digest("hex");
+    tree.push(`100644 blob ${oid}\t${file}`);
   }
-
-  const acceptedMain = async () => ({ auth: 0, api: { [WATCHER_REMOTE_PATH]: { body: await readFile(WATCHER, "utf8") } } });
-
-  it("refuses to install when accepted main carries different watcher bytes", async () => {
-    const space = await workspace("not-accepted", true);
-    const result = await runInstaller(space, ["-WhatIf", "-GhPath", space.gh], {
-      auth: 0,
-      api: { [WATCHER_REMOTE_PATH]: { body: "# different bytes\n" } },
+  await mkdir(tools);
+  await mkdir(dirname(scanner));
+  for (const file of ["gh.exe", "git.exe", "npm.cmd", "node.exe"]) await writeFile(join(tools, file), "fixture");
+  const cli = join(tools, "node_modules/npm/bin/npm-cli.js");
+  await mkdir(dirname(cli), {recursive: true});
+  await writeFile(cli, "fixture");
+  await writeFile(scanner, "fixture");
+  await writeFile(join(source, ".env"), "UNTRUSTED_DOTENV=from-worktree\n");
+  await writeFile(join(root, "tree"), tree.join("\n"));
+  await writeFile(join(root, "drive.ps1"), driver);
+  const watcher = join(source, "scripts", "maintenance-watch.ps1");
+  const bunDir = dirname(await realpath(process.execPath));
+  const unverified = join(root, "unverified");
+  await mkdir(unverified);
+  for (const file of ["git.exe", "npm.cmd"]) await writeFile(join(unverified, file), "not the first on PATH");
+  const path = `${tools};${bunDir};${unverified};${join(system, "System32")}`;
+  const env = {
+    SystemRoot: system, WINDIR: system, LOCALAPPDATA: local, TEMP: root, TMP: root, PATH: path, PATHEXT: ".COM;.EXE;.BAT;.CMD",
+    FIXTURE: root, SOURCE: source, SCANNER: scanner, WATCHER: watcher, OMP_LOCAL_ACCEPTED_SHA: "f".repeat(40),
+    MAINTENANCE_API_KEY: "fixture-private-value", MAINTENANCE_MODEL: "fixture-model", MAINTENANCE_BASE_URL: "https://model.invalid",
+    GH_TOKEN: "injected", GITHUB_TOKEN: "injected", OPENAI_API_KEY: "injected", EXTRA_CREDENTIAL: "injected",
+  };
+  const run = (installer: boolean, flags: string[], mode: string, extra: Record<string, string>, expectedError = "") => {
+    const child = Bun.spawnSync([powershell, "-NoProfile", "-NonInteractive", "-File", join(root, "drive.ps1")], {
+      cwd: root, env: { ...env, FLAGS: flags.join(","), MODE: mode, INSTALLER: installer ? "yes" : "no", ...extra },
+      timeout: 20_000, stdout: "pipe", stderr: "pipe",
     });
-    expect(result.payload.decision).toBe("main-not-accepted");
-    expect(result.code).toBe(1);
-    expect(existsSync(join(space.watchRoot, "watch.ps1"))).toBe(false);
-    expect(existsSync(join(space.watchRoot, "state.json"))).toBe(false);
-  });
+    if (child.exitedDueToTimeout || child.exitCode == null || child.signalCode) {
+      throw Error(`PowerShell did not complete: ${installer ? "installer" : "watcher"} ${flags.join(",")} ${mode}`);
+    }
+    const stdout = child.stdout.toString().trim();
+    const stderr = child.stderr.toString();
+    expect(expectedError ? stderr.replace(/\r?\n$/, "") : stderr).toBe(expectedError);
+    expect(stdout).not.toContain("fixture-private-value");
+    expect(stdout).not.toContain("ghp_not_for_the_log");
+    const data = JSON.parse(stdout);
+    return { ...data, code: child.exitCode };
+  };
+  return {
+    root, source, scanner, tools, cli, bunDir, watcher, runtime, task: join(root, "task.json"), log: join(runtime, "watch.log"), path,
+    pin: join(runtime, "orca.pin"),
+    tick: (flags: string[] = [], mode = "", extra: Record<string, string> = {}, expectedError = "") => run(false, flags, mode, extra, expectedError),
+    install: (flags: string[] = [], mode = "", extra: Record<string, string> = {}) => run(true, flags, mode, extra),
+    async calls() {
+      const file = join(root, "calls");
+      return existsSync(file) ? (await readFile(file, "utf8")).trim().split("\n").map(line => JSON.parse(line)) : [];
+    },
+  };
+}
 
-  it("plans the hourly task from the accepted watcher without changing anything", async () => {
-    const space = await workspace("plan", true);
-    // A machine that already runs the real watcher owns this task name, and the installer must
-    // refuse to plan over it; that refusal is covered by the ownership case, not here.
-    const probe = Bun.spawnSync(
-      [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", `if (Get-ScheduledTask -TaskName '${TASK_NAME}' -ErrorAction SilentlyContinue) { 'present' } else { 'absent' }`],
-      { stdout: "pipe", stderr: "pipe", timeout: 120_000 },
-    );
-    if (probe.stdout.toString().trim() === "present") return;
-    const result = await runInstaller(space, ["-WhatIf", "-GhPath", space.gh], await acceptedMain());
-    expect(result.payload.decision).toBe("install-plan");
-    expect(result.code).toBe(0);
-    expect(["absent", "match"]).toContain(String(result.payload.ownership));
-    expect(String(result.payload.arguments)).toBe(
-      `-NoProfile -NonInteractive -File "${join(space.localAppData, "omp-settings-ru", "maintenance", "watch.ps1")}" -Once`,
-    );
-    expect(String(result.payload.repository)).toBe(REPOSITORY);
-    expect(String(result.payload.user)).not.toBe("");
-    expect(existsSync(join(space.watchRoot, "watch.ps1"))).toBe(false);
-    expect(existsSync(join(space.watchRoot, "state.json"))).toBe(false);
-  });
+async function installed() {
+  const space = await workspace();
+  const result = space.install();
+  expect(result).toMatchObject({ decision: "installed", code: 0, acceptedSha: accepted });
+  return { ...space, snapshot: dirname(dirname(result.watcherPath)), script: String(result.watcherPath), config: String(result.configPath) };
+}
 
-  it("reports a missing GitHub login before touching the disk", async () => {
-    const space = await workspace("auth", true);
-    const result = await runInstaller(space, ["-WhatIf", "-GhPath", space.gh], { auth: 1, api: {} });
-    expect(result.payload.decision).toBe("gh-auth-failed");
-    expect(result.code).toBe(1);
-    expect(existsSync(join(space.watchRoot, "watch.ps1"))).toBe(false);
-    expect(existsSync(join(space.watchRoot, "state.json"))).toBe(false);
-  });
+describe("local maintenance watcher", () => {
+  it("only permits an uninstalled worktree for an explicit, credential-free dry run", async () => {
+    const s = await workspace();
+    expect(s.tick()).toMatchObject({ code: 1, decision: "watch-not-installed" });
+    expect(s.tick(["DryRun", "RetryBlocked"])).toMatchObject({ code: 1, decision: "mode-conflict" });
+    expect(s.tick(["DryRun", "Status"])).toMatchObject({ code: 1, decision: "mode-conflict" });
+    expect(s.tick(["DryRun"])).toMatchObject({ code: 0, decision: "no-work", dryRun: true });
+    const calls = await s.calls();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ args: ["--dry-run", "--state-dir", s.runtime], cwd: s.source, key: false, model: false, url: false, token: false });
+    expect(calls[0].sha).toBeUndefined();
+    expect(calls[0].path.toLowerCase().endsWith(`;${s.path.toLowerCase()}`)).toBe(true);
+    expect(calls[0].dotenv).toBeUndefined();
+    expect(existsSync(s.runtime)).toBe(false);
+  }, shortScenario);
 
-  it("refuses a task of the same name with a different action, account, logon type or run level", async () => {
-    const space = await workspace("ownership", true);
-    const driver = join(space.root, "ownership.ps1");
-    await writeFile(
-      driver,
-      [
-        "param([string]$Installer, [string]$PowerShell)",
-        "Set-StrictMode -Version Latest",
-        "$ErrorActionPreference = 'Stop'",
-        ". $Installer",
-        "$arguments = '-NoProfile -NonInteractive -File \"C:\\runtime\\maintenance-watch.ps1\" -Once'",
-        "function New-Task([string]$Execute, [string]$TaskArguments, [string]$User, [string]$Logon, [string]$Level) {",
-        "    return [pscustomobject]@{",
-        "        Actions = @([pscustomobject]@{ Execute = $Execute; Arguments = $TaskArguments })",
-        "        Principal = [pscustomobject]@{ UserId = $User; LogonType = $Logon; RunLevel = $Level }",
-        "    }",
-        "}",
-        "$results = [ordered]@{",
-        "    match = Test-TaskOwnership -Task (New-Task $PowerShell $arguments 'EXAMPLE\\owner' 'Interactive' 'Limited') -ExpectedExecute $PowerShell -ExpectedArguments $arguments -ExpectedUserId 'EXAMPLE\\owner'",
-        "    otherAccount = Test-TaskOwnership -Task (New-Task $PowerShell $arguments 'EXAMPLE\\stranger' 'Interactive' 'Limited') -ExpectedExecute $PowerShell -ExpectedArguments $arguments -ExpectedUserId 'EXAMPLE\\owner'",
-        "    otherAction = Test-TaskOwnership -Task (New-Task 'C:\\Windows\\System32\\cmd.exe' '/c whoami' 'EXAMPLE\\owner' 'Interactive' 'Limited') -ExpectedExecute $PowerShell -ExpectedArguments $arguments -ExpectedUserId 'EXAMPLE\\owner'",
-        "    otherLogon = Test-TaskOwnership -Task (New-Task $PowerShell $arguments 'EXAMPLE\\owner' 'ServiceAccount' 'Limited') -ExpectedExecute $PowerShell -ExpectedArguments $arguments -ExpectedUserId 'EXAMPLE\\owner'",
-        "    elevated = Test-TaskOwnership -Task (New-Task $PowerShell $arguments 'EXAMPLE\\owner' 'Interactive' 'Highest') -ExpectedExecute $PowerShell -ExpectedArguments $arguments -ExpectedUserId 'EXAMPLE\\owner'",
-        "    absent = Test-TaskOwnership -Task $null -ExpectedExecute $PowerShell -ExpectedArguments $arguments -ExpectedUserId 'EXAMPLE\\owner'",
-        "}",
-        "Write-Output (ConvertTo-Json -InputObject $results -Compress)",
-      ].join("\n"),
-    );
-    const child = Bun.spawnSync([POWERSHELL, "-NoProfile", "-NonInteractive", "-File", driver, space.installer, POWERSHELL], {
-      stdout: "pipe",
-      stderr: "pipe",
-      timeout: 120_000,
+  it("runs only the installed revision, preserves the CLI's state and never logs its streams", async () => {
+    const s = await installed();
+    await writeFile(join(s.source, "scripts", "maintenance-local.ts"), "throw new Error('worktree executed');");
+    await writeFile(s.log, "x".repeat(1024 * 1024));
+    await writeFile(s.log + ".1", "previous");
+    expect(s.tick([], "scheduled")).toMatchObject({ code: 0, decision: "no-work", dryRun: false, version: "1.2.3" });
+    const [call] = await s.calls();
+    expect(call).toMatchObject({ cwd: s.snapshot, args: ["--apply", "--state-dir", s.runtime], sha: accepted, scanner: s.scanner,
+      key: true, model: true, url: true, token: false });
+    expect(call.path).not.toContain("unverified");
+    const verified = call.path.toLowerCase().split(";");
+    for (const dir of [s.tools, s.bunDir, dirname(s.scanner), dirname(powershell)]) expect(verified).toContain(dir.toLowerCase());
+    expect((await stat(s.log + ".1")).size).toBe(1024 * 1024);
+    const log = await readFile(s.log, "utf8");
+    expect(log).not.toMatch(/fixture-private-value|ghp_not_for_the_log|arbitrary/);
+    expect(JSON.parse(log)).toMatchObject({ decision: "no-work", baseSha: "b".repeat(40), candidateVersion: "19.9.1", headSha: "c".repeat(40), exitCode: 0 });
+    const state = join(s.runtime, "local-state.json");
+    expect(JSON.parse(await readFile(state, "utf8")).private).toBe("fixture-private-value");
+    expect(s.tick(["Status"])).toMatchObject({ code: 0, installed: true, watcherPath: s.script, configPath: s.config, acceptedSha: accepted,
+      taskInfo: { lastTaskResult: 1 }, state: { stage: "verify", failures: 1 } });
+    await writeFile(state, "{bad json");
+    expect(s.tick(["Status"])).toMatchObject({ state: null, stateInvalid: true });
+    expect(await readFile(state, "utf8")).toBe("{bad json");
+    expect(await s.calls()).toHaveLength(1);
+  }, shortScenario);
+
+  it("uses the pinned dry run without writes, and retries a block only on explicit request", async () => {
+    const s = await installed();
+    expect(s.tick(["DryRun"])).toMatchObject({ code: 0, dryRun: true });
+    expect(existsSync(s.log)).toBe(false);
+    expect(existsSync(join(s.runtime, "local-state.json"))).toBe(false);
+    expect(s.tick(["Once", "RetryBlocked"], "refuse")).toMatchObject({ code: 1, exitCode: 1, decision: "blocked", reason: "model-http-402" });
+    const calls = await s.calls();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ cwd: s.snapshot, args: ["--dry-run", "--state-dir", s.runtime], sha: accepted, key: false, model: false, url: false });
+    expect(calls[1].args).toEqual(["--apply", "--state-dir", s.runtime, "--retry-blocked"]);
+    expect(JSON.parse(await readFile(s.log, "utf8"))).toMatchObject({ decision: "blocked", reason: "model-http-402", exitCode: 1 });
+  }, shortScenario);
+
+  it("fails closed on a malformed last line or a hung CLI instead of reporting the earlier success", async () => {
+    const s = await installed();
+    expect(s.tick(["Once"], "bad")).toMatchObject({ code: 1, decision: "controller-output-invalid" });
+    expect(s.tick([], "hang")).toMatchObject({ code: 1, decision: "controller-timeout" });
+    expect(await s.calls()).toHaveLength(2);
+    expect(await readFile(s.log, "utf8")).not.toContain("fixture-private-value");
+  }, shortScenario);
+
+  it("never reaches the CLI on pause, hosted credentials, altered tools, files or config", async () => {
+    const s = await installed();
+    await writeFile(join(s.runtime, "PAUSED"), "");
+    expect(s.tick(["Once", "RetryBlocked"])).toMatchObject({ code: 0, decision: "paused" });
+    expect(s.tick(["Status"]).paused).toBe(true);
+    await rm(join(s.runtime, "PAUSED"));
+    expect(s.tick([], "", { MAINTENANCE_PAUSED: "true" })).toMatchObject({ code: 0, decision: "paused" });
+    expect(s.tick(["Status"], "", { MAINTENANCE_PAUSED: "true" }).paused).toBe(true);
+    expect(s.tick([], "", { MAINTENANCE_PAUSED: "1" })).toMatchObject({ code: 1, decision: "maintenance-pause-invalid" });
+    expect(s.tick([], "", { MAINTENANCE_GH_TOKEN: "injected" })).toMatchObject({ code: 1, decision: "maintenance-token-forbidden" });
+    const source = join(s.snapshot, "src", "source.ts");
+    const original = await readFile(source);
+    await writeFile(source, "changed");
+    expect(s.tick(["DryRun"])).toMatchObject({ code: 1, decision: "snapshot-invalid" });
+    await writeFile(source, original);
+    await writeFile(join(s.snapshot, ".env"), "BUN_OPTIONS=unexpected");
+    expect(s.tick()).toMatchObject({ code: 1, decision: "snapshot-invalid" });
+    await rm(join(s.snapshot, ".env"));
+    await writeFile(s.scanner, "changed");
+    expect(s.tick().code).toBe(1);
+    await writeFile(s.scanner, "fixture");
+    await writeFile(s.cli, "changed");
+    expect(s.tick()).toMatchObject({code: 1, decision: "tool-invalid"});
+    await writeFile(s.cli, "fixture");
+    const config = JSON.parse(await readFile(s.config, "utf8"));
+    config.tools.bun.path = join(s.source, "bun.exe");
+    await writeFile(s.config, JSON.stringify(config));
+    expect(s.tick()).toMatchObject({ code: 1, decision: "watch-config-invalid" });
+    expect(await s.calls()).toEqual([]);
+  }, longScenario);
+
+  for (const scope of ["Global", "Local"]) it(`excludes ticks and switches on the ${scope} mutex without blocking a second root`, async () => {
+    const held = await installed();
+    const other = await workspace();
+    const seed = scope === "Global" ? held.runtime.toUpperCase() : held.runtime;
+    const mutex = `${scope}\\omp-settings-ru-maintenance-` + createHash("sha256").update(seed).digest("hex").slice(0, 16);
+    const child = Bun.spawn([powershell, "-NoProfile", "-NonInteractive", "-Command",
+      `$m=[Threading.Mutex]::new($false,'${mutex}'); if (-not $m.WaitOne(0)) {exit 2}; [Console]::WriteLine('ready'); [void][Console]::ReadLine(); $m.ReleaseMutex()`],
+      { env: { SystemRoot: system, WINDIR: system, TEMP: held.root, TMP: held.root }, stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout: shortScenario });
+    try {
+      const first = await child.stdout.getReader().read();
+      expect(new TextDecoder().decode(first.value).trim()).toBe("ready");
+      expect(held.tick()).toMatchObject({ code: 0, decision: "busy" });
+      expect(held.install(["Uninstall"])).toMatchObject({ code: 1, decision: "watch-busy" });
+      expect(existsSync(held.task)).toBe(true);
+      expect(other.tick(["DryRun"])).toMatchObject({ code: 0, decision: "no-work" });
+      expect(await held.calls()).toEqual([]);
+    } finally {
+      child.stdin.end();
+      expect(await child.exited).toBe(0);
+    }
+  }, shortScenario);
+});
+
+describe("Orca maintenance watcher", () => {
+  it("plans without writes, applies only the pinned generation and preserves data on removal", async () => {
+    const s = await workspace();
+    expect(s.install(["Orca", "WhatIf"])).toMatchObject({ code: 0, decision: "orca-install-plan" });
+    for (const file of [s.runtime, s.task, s.pin]) expect(existsSync(file)).toBe(false);
+    const first = s.install(["Orca"]);
+    expect(first).toMatchObject({ code: 0, decision: "orca-installed", acceptedSha: accepted });
+    expect(first.installationId).toMatch(/^[a-f0-9]{32}$/);
+    expect(existsSync(s.task)).toBe(false);
+    expect(s.tick(["Orca", "Once"]).code).toBe(1);
+    const current = s.install(["Orca"]);
+    expect(current).toMatchObject({ code: 0, decision: "orca-installed", acceptedSha: accepted });
+    expect(current.installationId).toMatch(/^[a-f0-9]{32}$/);
+    expect(current.installationId).not.toBe(first.installationId);
+    expect(current.watcherPath).not.toBe(first.watcherPath);
+    expect(s.tick(["Orca", "Once"], "", { WATCHER: first.watcherPath }).code).toBe(1);
+    expect(await s.calls()).toEqual([]);
+    const config = await readFile(current.configPath);
+    const id = createHash("sha256").update(config).digest("hex");
+    const snapshot = join(s.runtime, "trusted", id, "snapshot");
+    expect(current.watcherPath).toBe(join(snapshot, "scripts", "maintenance-watch.ps1"));
+    expect(existsSync(s.pin)).toBe(true);
+    expect(config.toString()).not.toMatch(/fixture-private-value|fixture-model|model\.invalid|injected/);
+    await writeFile(join(s.source, "scripts", "maintenance-local.ts"), "throw new Error('worktree executed');");
+    const pinned = { WATCHER: current.watcherPath };
+    expect(s.tick(["Orca", "Once"], "", pinned)).toMatchObject({ code: 0, decision: "no-work", dryRun: false });
+    expect(await s.calls()).toEqual([expect.objectContaining({ cwd: snapshot, args: ["--apply", "--state-dir", s.runtime],
+      sha: accepted, scanner: s.scanner, key: true, model: true, url: true, token: false })]);
+    expect(await readFile(s.log, "utf8")).not.toMatch(/fixture-private-value|ghp_not_for_the_log|arbitrary/);
+    const state = join(s.runtime, "local-state.json");
+    const saved = await readFile(state, "utf8");
+    expect(s.install(["Orca", "Uninstall"])).toMatchObject({ code: 0, decision: "orca-uninstalled" });
+    expect(s.install(["Orca", "Uninstall"])).toMatchObject({ code: 0, decision: "not-installed" });
+    expect(existsSync(s.pin)).toBe(false);
+    expect(existsSync(s.task)).toBe(false);
+    expect(s.tick(["Orca", "Once"], "", pinned).code).toBe(1);
+    expect(await s.calls()).toHaveLength(1);
+    expect(await readFile(state, "utf8")).toBe(saved);
+    for (const file of [current.configPath, current.watcherPath, s.log]) expect(existsSync(file)).toBe(true);
+  }, longScenario);
+
+  it("rejects competing Windows registrations in either direction, including Ready and foreign tasks", async () => {
+    const s = await installed();
+    const ready = await readFile(s.task, "utf8");
+    const task = JSON.parse(ready);
+    expect(task.State).toBe("Ready");
+    const conflict = { code: 1, decision: "scheduler-conflict" };
+    expect(s.install(["Orca"])).toMatchObject(conflict);
+    expect(await readFile(s.task, "utf8")).toBe(ready);
+    expect(existsSync(s.pin)).toBe(false);
+    expect(s.install(["Uninstall"]).decision).toBe("uninstalled");
+    const current = s.install(["Orca"]);
+    expect(current.decision).toBe("orca-installed");
+    const pin = await readFile(s.pin);
+    expect(s.install()).toMatchObject(conflict);
+    expect(existsSync(s.task)).toBe(false);
+    task.Actions[0].Execute = join(system, "System32", "cmd.exe");
+    for (const contents of [ready, JSON.stringify(task)]) {
+      await writeFile(s.task, contents);
+      expect(s.tick(["Orca", "Once"], "", { WATCHER: current.watcherPath })).toMatchObject(conflict);
+      expect(s.install(["Orca"])).toMatchObject(conflict);
+      expect(await readFile(s.task, "utf8")).toBe(contents);
+      expect(await readFile(s.pin)).toEqual(pin);
+    }
+    expect(await s.calls()).toEqual([]);
+  }, longScenario);
+
+  it("bootstraps both Orca commands only after verifying the pinned watcher", async () => {
+    const s = await workspace();
+    const planned = s.tick(["Orca", "Commands"]);
+    expect(planned.code).toBe(0);
+    expect(planned.installationId).toMatch(/^[a-f0-9]{32}$/);
+    for (const file of [s.runtime, s.task, s.pin]) expect(existsSync(file)).toBe(false);
+    const run = { ORCA_BODY: Buffer.from(planned.run, "utf16le").toString("base64") };
+    const requested = { ORCA_INSTALL_ID: planned.installationId };
+    const current = s.install(["Orca"], "", requested);
+    expect(current).toMatchObject({ code: 0, decision: "orca-installed", installationId: planned.installationId });
+    const pin = await readFile(s.pin);
+    const before = await readdir(s.runtime);
+    const commands = s.tick(["Orca", "Commands"]);
+    expect(commands.code).toBe(0);
+    expect(commands.installationId).toBe(current.installationId);
+    expect(commands.precheck).toMatch(/powershell\.exe"?\s+.*-EncodedCommand\s+[A-Za-z0-9+/]+=*$/i);
+    expect(await s.calls()).toEqual([]);
+    expect(await readdir(s.runtime)).toEqual(before);
+    expect(await readFile(s.pin)).toEqual(pin);
+    expect(existsSync(s.task)).toBe(false);
+    const precheck = { ORCA_BODY: commands.precheck.split(/\s+/).at(-1) };
+    expect(s.tick([], "resume", precheck)).toMatchObject({ code: 0, decision: "resume", dryRun: true });
+    expect(s.tick([], "", run)).toMatchObject({ code: 0, decision: "no-work", dryRun: false });
+    const snapshot = dirname(dirname(current.watcherPath));
+    const calls = await s.calls();
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ cwd: snapshot, args: ["--dry-run", "--state-dir", s.runtime],
+      hasKey: false, model: false, url: false, token: false });
+    expect(calls[1]).toMatchObject({ cwd: snapshot, args: ["--apply", "--state-dir", s.runtime], key: true, token: false });
+    expect(s.install(["Orca"], "", requested)).toMatchObject({ code: 1, decision: "orca-id-reused" });
+    expect(await readFile(s.pin)).toEqual(pin);
+    const replacement = s.install(["Orca"]);
+    expect(replacement).toMatchObject({ code: 0, decision: "orca-installed" });
+    const next = s.tick(["Orca", "Commands"]);
+    expect(next.code).toBe(0);
+    expect(replacement.installationId).toBeString();
+    expect(next.installationId).toBe(replacement.installationId);
+    expect(next.installationId).not.toBe(commands.installationId);
+    await writeFile(s.pin, pin);
+    const nextRun = { ORCA_BODY: Buffer.from(next.run, "utf16le").toString("base64") };
+    expect(s.tick([], "", nextRun)).toMatchObject({ decision: "orca-generation-mismatch", code: 1 });
+    expect(await s.calls()).toHaveLength(2);
+    await writeFile(current.watcherPath, "[IO.File]::WriteAllText((Join-Path $env:FIXTURE 'unexpected-load'), 'loaded')\r\n");
+    const failed = { decision: "orca-bootstrap-failed", exitCode: 1 };
+    expect(s.tick([], "resume", precheck, "WARN: orca-precheck-failed")).toMatchObject({ ...failed, code: 0 });
+    expect(s.tick([], "", run)).toMatchObject({ ...failed, code: 1 });
+    expect(existsSync(join(s.root, "unexpected-load"))).toBe(false);
+    expect(await s.calls()).toHaveLength(2);
+  }, longScenario);
+
+  it("locks the controller, imported source and configuration until the Orca child exits", async () => {
+    const s = await workspace();
+    const current = s.install(["Orca"]);
+    expect(current).toMatchObject({ code: 0, decision: "orca-installed" });
+    const snapshot = dirname(dirname(current.watcherPath));
+    const files = [join(snapshot, "scripts", "maintenance-local.ts"), join(snapshot, "src", "source.ts"), current.configPath];
+    const original = await Promise.all(files.map(file => readFile(file)));
+    expect(s.tick(["Orca", "Once"], "replace", { WATCHER: current.watcherPath })).toMatchObject({
+      code: 0, decision: "no-work", dryRun: false,
     });
-    expect(child.stderr.toString()).toBe("");
-    const results = JSON.parse(child.stdout.toString().trim()) as Record<string, string>;
-    expect(results.match).toBe("match");
-    expect(results.otherAccount).toBe("conflict");
-    expect(results.otherAction).toBe("conflict");
-    expect(results.otherLogon).toBe("conflict");
-    expect(results.elevated).toBe("conflict");
-    expect(results.absent).toBe("absent");
-  });
+    expect(await s.calls()).toEqual([expect.objectContaining({ cwd: snapshot, args: ["--apply", "--state-dir", s.runtime] })]);
+    const denied = expect.stringMatching(/^(EPERM|EBUSY|EACCES)$/);
+    expect(JSON.parse(await readFile(join(s.root, "replace-attempts.json"), "utf8"))).toEqual({
+      "scripts/maintenance-local.ts": denied, "src/source.ts": denied, "../config.json": denied,
+    });
+    for (const [index, file] of files.entries()) {
+      expect(await readFile(file)).toEqual(original[index]!);
+      await writeFile(file, "unlocked");
+      expect(await readFile(file, "utf8")).toBe("unlocked");
+    }
+  }, shortScenario);
 
-  it("reports an absent task on uninstall and keeps runtime files", async () => {
-    const space = await workspace("uninstall", true);
-    const watchRoot = join(space.localAppData, "omp-settings-ru", "maintenance");
-    await writeFile(join(watchRoot, "state.json"), "{}\n");
-    const probe = Bun.spawnSync(
-      [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", `if (Get-ScheduledTask -TaskName '${TASK_NAME}' -ErrorAction SilentlyContinue) { 'present' } else { 'absent' }`],
-      { stdout: "pipe", stderr: "pipe", timeout: 120_000 },
-    );
-    // A machine that already runs the real watcher is never unregistered by a test.
-    if (probe.stdout.toString().trim() === "present") return;
-    const result = await runInstaller(space, ["-Uninstall"], { auth: 0, api: {} });
-    expect(result.payload.decision).toBe("not-installed");
-    expect(result.code).toBe(0);
-    expect(existsSync(join(watchRoot, "state.json"))).toBe(true);
-  });
+  it("refuses a tampered pin, snapshot or configuration before applying", async () => {
+    const s = await workspace();
+    const current = s.install(["Orca"]);
+    expect(current.decision).toBe("orca-installed");
+    const pinned = { WATCHER: current.watcherPath };
+    const pin = await readFile(s.pin);
+    const offset = Math.floor(pin.length / 2);
+    const changed = Buffer.from(pin);
+    changed.writeUInt8(pin.readUInt8(offset) ^ 1, offset);
+    await writeFile(s.pin, changed);
+    expect(s.tick(["Orca", "Once"], "", pinned).code).toBe(1);
+    await writeFile(s.pin, pin);
+    const source = join(dirname(dirname(current.watcherPath)), "src", "source.ts");
+    const original = await readFile(source);
+    await writeFile(source, "changed");
+    expect(s.tick(["Orca", "Once"], "", pinned).code).toBe(1);
+    await writeFile(source, original);
+    const config = JSON.parse(await readFile(current.configPath, "utf8"));
+    config.tools.bun.path = join(s.source, "bun.exe");
+    await writeFile(current.configPath, JSON.stringify(config));
+    expect(s.tick(["Orca", "Once"], "", pinned).code).toBe(1);
+    expect(await s.calls()).toEqual([]);
+  }, shortScenario);
+
+  it("prechecks without credentials or writes, skipping only idle outcomes and surfacing errors safely", async () => {
+    const s = await workspace();
+    const current = s.install(["Orca"]);
+    expect(current.decision).toBe("orca-installed");
+    const pinned = { WATCHER: current.watcherPath };
+    const before = await readdir(s.runtime);
+    const pin = await readFile(s.pin);
+    for (const flag of ["Once", "RetryBlocked"]) {
+      expect(s.tick(["Orca", "Precheck", flag], "", pinned).code).toBe(1);
+    }
+    expect(await s.calls()).toEqual([]);
+    const warning = "WARN: orca-precheck-failed";
+    const cases = [
+      ["no-work", "no-work", 1, 0, ""], ["paused", "paused", 1, 0, ""],
+      ["busy", "busy", 1, 0, ""], ["cooldown", "cooldown", 1, 0, ""],
+      ["resume", "resume", 0, 0, ""], ["prepare", "prepare", 0, 0, ""],
+      ["recover", "recover", 0, 0, ""], ["blocked", "blocked", 0, 1, warning],
+      ["refuse", "blocked", 0, 1, warning], ["failed-no-work", "no-work", 0, 7, warning],
+      ["bad", "controller-output-invalid", 0, 1, warning],
+    ] as const;
+    for (const [mode, decision, code, exitCode, stderr] of cases) {
+      expect(s.tick(["Orca", "Precheck"], mode, pinned, stderr)).toMatchObject({ code, decision, exitCode, dryRun: true });
+    }
+    const calls = await s.calls();
+    expect(calls).toHaveLength(cases.length);
+    for (const call of calls) {
+      expect(call).toMatchObject({ cwd: dirname(dirname(current.watcherPath)), args: ["--dry-run", "--state-dir", s.runtime],
+        sha: accepted, hasKey: false, model: false, url: false, token: false });
+      expect(call.dotenv).toBeUndefined();
+    }
+    expect(await readdir(s.runtime)).toEqual(before);
+    expect(await readFile(s.pin)).toEqual(pin);
+    for (const file of [s.task, s.log, join(s.runtime, "local-state.json")]) expect(existsSync(file)).toBe(false);
+  }, longScenario);
+});
+
+describe("local task installation", () => {
+  it("plans without writing and refuses unauthenticated, dirty, drifting or substituted sources", async () => {
+    const s = await workspace();
+    expect(s.install(["WhatIf"])).toMatchObject({ code: 0, decision: "install-plan", ownership: "absent", acceptedSha: accepted });
+    for (const mode of ["no-auth", "empty", "file", "inactive", "unknown", "other-login", "invalid", "ambiguous"]) {
+      expect(s.install(["WhatIf"], mode)).toMatchObject({ code: 1, decision: "gh-auth-failed" });
+    }
+    for (const mode of ["branch", "dirty", "remote-moved"]) expect(s.install(["WhatIf"], mode).code).toBe(1);
+    const fake = join(s.source, "gitleaks.exe");
+    await writeFile(fake, "worktree tool");
+    expect(s.install(["WhatIf"], "", { SCANNER: fake }).code).toBe(1);
+    await rm(join(s.tools, "node.exe"));
+    expect(s.install(["WhatIf"])).toMatchObject({ code: 1, decision: "tool-invalid" });
+    await writeFile(s.watcher, "throw 'not accepted'");
+    expect(s.install(["WhatIf"])).toMatchObject({ code: 1, decision: "main-not-accepted" });
+    expect(existsSync(s.task)).toBe(false);
+    expect(existsSync(s.runtime)).toBe(false);
+  }, longScenario);
+
+  it("pins the limited task's first executable byte and switches generations only on reinstall", async () => {
+    const s = await installed();
+    const task = JSON.parse(await readFile(s.task, "utf8"));
+    expect(task).toMatchObject({ TaskPath: "\\", TaskName: taskName, Principal: { LogonType: "Interactive", RunLevel: "Limited" },
+      Trigger: { minutes: 10 }, Settings: { instances: "IgnoreNew", hours: 3, start: true, wake: false } });
+    expect(task.Actions).toHaveLength(1);
+    expect(task.Actions[0].Execute.toLowerCase()).toBe(powershell.toLowerCase());
+    expect(task.Actions[0].Arguments).not.toMatch(/RetryBlocked|ExecutionPolicy|fixture-private-value/i);
+    const bytes = await readFile(s.config);
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    expect(s.snapshot).toBe(join(s.runtime, "trusted", hash, "snapshot"));
+    expect(bytes.toString()).not.toMatch(/fixture-private-value|fixture-model|model\.invalid/);
+    expect(JSON.parse(bytes.toString()).acceptedSha).toBe(accepted);
+    expect(existsSync(join(s.snapshot, ".env"))).toBe(false);
+    await writeFile(s.script, "throw 'tampered'");
+    expect(s.tick([], "scheduled")).toMatchObject({ code: 1, decision: "watcher-integrity-failed" });
+    expect(s.tick(["DryRun"]).code).toBe(1);
+    expect(await s.calls()).toEqual([]);
+    expect(await readdir(join(s.runtime, "trusted"))).toEqual([hash]);
+    const replacement = s.install();
+    expect(replacement).toMatchObject({ code: 0, decision: "installed" });
+    expect(replacement.configPath).not.toBe(s.config);
+    expect(await readFile(s.script, "utf8")).toBe("throw 'tampered'");
+  }, shortScenario);
+
+  it("will not replace or remove foreign actions, arguments, principals or privilege levels", async () => {
+    const s = await installed();
+    const task = JSON.parse(await readFile(s.task, "utf8"));
+    const action = task.Actions[0];
+    const user = task.Principal.UserId.split("\\").at(-1);
+    for (const change of [
+      { Actions: [{ ...action, Execute: join(system, "System32", "cmd.exe") }] },
+      { Actions: [{ ...action, Arguments: `${action.Arguments} -RetryBlocked` }] },
+      { Actions: [action, action] },
+      { Principal: { ...task.Principal, UserId: `OTHER\\${user}` } },
+      { Principal: { ...task.Principal, RunLevel: "Highest" } },
+      { Principal: { ...task.Principal, LogonType: "ServiceAccount" } },
+    ]) {
+      const foreign = JSON.stringify({ ...task, ...change });
+      await writeFile(s.task, foreign);
+      expect(s.install(["Uninstall"])).toMatchObject({ code: 1, decision: "scheduled-task-ownership-conflict" });
+      expect(await readFile(s.task, "utf8")).toBe(foreign);
+    }
+    expect(s.install()).toMatchObject({ code: 1, decision: "scheduled-task-ownership-conflict" });
+    expect(await readdir(join(s.runtime, "trusted"))).toHaveLength(1);
+  }, longScenario);
+
+  it("recognizes the exact windowless legacy action, not an arbitrary wrapper with the same leaf name", async () => {
+    const s = await installed();
+    const task = JSON.parse(await readFile(s.task, "utf8"));
+    const local = dirname(dirname(s.runtime));
+    const runner = join(local, "OrcaTaskRunner", "run.pyw");
+    task.Description = "";
+    const action = task.Actions[0];
+    action.Execute = join(local, "Programs", "Python", "Python312", "pythonw.exe");
+    const args = `-I -S "${runner}" "${powershell.toLowerCase()}" -NoProfile -NonInteractive -File "${join(s.runtime, "watch.ps1")}" -Once`;
+    for (const invalid of [args.replace(runner, join(local, "other", "run.pyw")), args.replace("-I", "-i"), args + " -Extra"]) {
+      action.Arguments = invalid;
+      await writeFile(s.task, JSON.stringify(task));
+      expect(s.install(["Uninstall"])).toMatchObject({code: 1, decision: "scheduled-task-ownership-conflict"});
+    }
+    action.Arguments = args;
+    await writeFile(s.task, JSON.stringify(task));
+    expect(s.install()).toMatchObject({ code: 0, decision: "installed", ownership: "legacy" });
+    expect(s.tick([], "scheduled")).toMatchObject({ code: 0, decision: "no-work" });
+  }, shortScenario);
+
+  it("switches an owned legacy task only through installation and uninstalls only that root task", async () => {
+    const s = await installed();
+    const task = JSON.parse(await readFile(s.task, "utf8"));
+    task.Description = "";
+    task.Actions[0].Arguments = `-NoProfile -NonInteractive -File "${join(s.runtime, "watch.ps1")}" -Once`;
+    await writeFile(s.task, JSON.stringify(task));
+    expect(s.tick().code).toBe(1);
+    expect(s.install()).toMatchObject({ code: 0, decision: "installed", ownership: "legacy" });
+    expect(s.tick(["Once"]).code).toBe(0);
+    expect(s.tick(["Once"], "", { WATCHER: s.script })).toMatchObject({ code: 1, decision: "watch-not-installed" });
+    await writeFile(s.watcher, "throw 'must not load a worktree script on removal'");
+    expect(s.install(["Uninstall", "WhatIf"]).decision).toBe("uninstall-plan");
+    expect(existsSync(s.task)).toBe(true);
+    expect(s.install(["Uninstall"]).decision).toBe("uninstalled");
+    expect(s.install(["Uninstall"]).decision).toBe("not-installed");
+    expect(existsSync(s.task)).toBe(false);
+    for (const file of [s.config, s.script, s.log, join(s.runtime, "local-state.json")]) expect(existsSync(file)).toBe(true);
+  }, longScenario);
 });

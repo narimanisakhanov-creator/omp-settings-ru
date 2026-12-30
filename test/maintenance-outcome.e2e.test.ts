@@ -1,14 +1,15 @@
 import { afterEach, expect, mock, setDefaultTimeout, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
 import { HostedGitHub } from "../scripts/maintenance/actions-github";
 import { validatePolicy } from "../scripts/maintenance/policy";
 import rawPolicy from "../maintenance.config.json";
 import { discover } from "../scripts/maintenance-actions";
 import { canStartPreparation, preparationDebt } from "../scripts/maintenance/outcome";
 
-// Real gh bridge and unzip subprocesses are deliberately exercised on Windows too.
+// Exercise the real gh bridge and ZIP reader, including Windows bsdtar.
 setDefaultTimeout(30_000);
 
 const cleanup: (() => void | Promise<void>)[] = [];
@@ -17,21 +18,32 @@ const baseSha = "a".repeat(40);
 const candidateVersion = "18.13.4";
 const repository = rawPolicy.repository;
 
-/** A real stored ZIP entry; the production unzip process reads these exact bytes. */
-function outcomeZip(value: unknown): Uint8Array {
-  const name = Buffer.from("maintenance-outcome.json"); const bytes = Buffer.from(JSON.stringify(value));
-  let crc = 0xffffffff;
-  for (const byte of bytes) { crc ^= byte; for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0); }
-  crc = (crc ^ 0xffffffff) >>> 0;
-  const local = Buffer.alloc(30); local.writeUInt32LE(0x04034b50); local.writeUInt16LE(20, 4); local.writeUInt32LE(crc, 14); local.writeUInt32LE(bytes.length, 18); local.writeUInt32LE(bytes.length, 22); local.writeUInt16LE(name.length, 26);
-  const central = Buffer.alloc(46); central.writeUInt32LE(0x02014b50); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt32LE(crc, 16); central.writeUInt32LE(bytes.length, 20); central.writeUInt32LE(bytes.length, 24); central.writeUInt16LE(name.length, 28);
-  const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50); end.writeUInt16LE(1, 8); end.writeUInt16LE(1, 10); end.writeUInt32LE(central.length + name.length, 12); end.writeUInt32LE(local.length + name.length + bytes.length, 16);
-  return Buffer.concat([local, name, bytes, central, name, end]);
+/** Real stored ZIP entries, including duplicate names. No external archiver is needed to prepare the fixtures. */
+function storedZip(entries: readonly (readonly [string, string])[]) {
+  const locals: Buffer[] = [], directory: Buffer[] = [];
+  let offset = 0;
+  for (const [path, content] of entries) {
+    const name = Buffer.from(path), bytes = Buffer.from(content);
+    let crc = 0xffffffff;
+    for (const byte of bytes) { crc ^= byte; for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0); }
+    crc = (crc ^ 0xffffffff) >>> 0;
+    const local = Buffer.alloc(30); local.writeUInt32LE(0x04034b50); local.writeUInt16LE(20, 4); local.writeUInt32LE(crc, 14); local.writeUInt32LE(bytes.length, 18); local.writeUInt32LE(bytes.length, 22); local.writeUInt16LE(name.length, 26);
+    const central = Buffer.alloc(46); central.writeUInt32LE(0x02014b50); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt32LE(crc, 16); central.writeUInt32LE(bytes.length, 20); central.writeUInt32LE(bytes.length, 24); central.writeUInt16LE(name.length, 28); central.writeUInt32LE(offset, 42);
+    locals.push(local, name, bytes); directory.push(central, name);
+    offset += local.length + name.length + bytes.length;
+  }
+  const central = Buffer.concat(directory);
+  const end = Buffer.alloc(22); end.writeUInt32LE(0x06054b50); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10); end.writeUInt32LE(central.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, central, end]);
+}
+function outcomeZip(value: unknown) {
+  return storedZip([["maintenance-outcome.json", JSON.stringify(value)]]);
 }
 const markerName = (attempt: number, reset = false) => `Record translate model-http-403 ${candidateVersion} attempt=${attempt} retry_blocked=${reset}`;
 interface Cycle { readonly id: number; readonly attempt?: number; readonly activeAttempt?: number; readonly expired?: boolean; readonly missing?: boolean; readonly selected?: boolean; readonly reason?: string; readonly retryable?: boolean; readonly foreign?: boolean; readonly extraArtifacts?: number; readonly value?: unknown; readonly path?: string; readonly artifactRunId?: number; readonly artifactAttempt?: number; readonly retryBlocked?: true; readonly httpStatus?: number; readonly selectionUploadFailed?: boolean }
 type MarkerCycle = Cycle & { event?: string; marker?: { name?: string; status?: 402 | 403; reset?: boolean; step?: Record<string, unknown>; job?: Record<string, unknown>; duplicate?: boolean }; runConclusion?: string; expiredAt?: string; attemptValues?: readonly unknown[]; attemptStarts?: readonly string[] };
-async function transport(cycles: readonly MarkerCycle[], base = baseSha, totalCount = cycles.length) {
+type HostedCycle = MarkerCycle & { zipBytes?: Uint8Array };
+async function transport(cycles: readonly HostedCycle[], base = baseSha, totalCount = cycles.length) {
   const root = await mkdtemp(join(tmpdir(), "outcome-http-")); cleanup.push(() => rm(root, { recursive: true, force: true }));
   const requests: string[] = [];
   const run = (cycle: MarkerCycle, attempt = cycle.attempt ?? 1) => ({ id: cycle.id, run_attempt: attempt, run_started_at: cycle.attemptStarts?.[attempt - 1], status: attempt === cycle.activeAttempt ? "in_progress" : "completed", conclusion: attempt === cycle.activeAttempt ? null : cycle.runConclusion ?? "failure", path: cycle.path ?? ".github/workflows/upstream-watch.yml", event: cycle.event ?? "workflow_dispatch", head_branch: "main", head_sha: base, repository: { id: 7, full_name: cycle.foreign ? "foreign/repository" : repository } });
@@ -39,6 +51,13 @@ async function transport(cycles: readonly MarkerCycle[], base = baseSha, totalCo
     const url = new URL(request.url); const path = url.pathname; requests.push(path + url.search);
     if (request.headers.get("authorization") !== "Bearer fixture-token") return new Response(null, { status: 401 });
     if (path.endsWith("/pulls")) return Response.json([]);
+    const metadata = path.match(/\/actions\/artifacts\/(\d+)$/);
+    if (metadata) {
+      const cycle = cycles.find(item => item.zipBytes && item.id * 1000 + 1 === Number(metadata[1]));
+      if (!cycle) return new Response(null, { status: 404 });
+      return Response.json({ id: Number(metadata[1]), name: `maintenance-${candidateVersion}-${cycle.id}-1`, expired: false,
+        size_in_bytes: cycle.zipBytes!.byteLength, workflow_run: { id: cycle.id, head_sha: base } });
+    }
     if (path.endsWith("/actions/workflows/upstream-watch.yml/runs")) {
       const page = Number(url.searchParams.get("page"));
       return Response.json({ total_count: totalCount, workflow_runs: [...cycles].sort((a, b) => b.id - a.id).slice((page - 1) * 100, page * 100).map(cycle => run(cycle)) });
@@ -52,6 +71,7 @@ async function transport(cycles: readonly MarkerCycle[], base = baseSha, totalCo
       const attempt = Number(jobs[2]); const marker = cycle?.marker;
       const step = { name: marker?.name ?? markerName(attempt, marker?.reset).replace("403", String(marker?.status ?? 403)), status: "completed", conclusion: "success", ...marker?.step };
       return Response.json({ jobs: [
+        ...(cycle?.zipBytes ? [{ name: "verify", run_id: cycle.id, head_sha: base, status: "completed", conclusion: "success" }] : []),
         { name: "prepare", conclusion: marker ? "success" : "skipped" },
         { name: "discover", steps: cycle?.selectionUploadFailed ? [{ name: `Record selected candidate ${candidateVersion}`, conclusion: "failure" }] : [] },
         ...(marker ? [{ name: "translate", run_id: cycle.id, run_attempt: attempt, head_sha: base, status: "completed", conclusion: "failure", steps: [
@@ -72,6 +92,8 @@ async function transport(cycles: readonly MarkerCycle[], base = baseSha, totalCo
     const zip = path.match(/\/actions\/artifacts\/(\d+)\/zip$/);
     if (zip) {
       const artifactId = Number(zip[1]);
+      const archived = cycles.find(item => item.id * 1000 + 1 === artifactId)?.zipBytes;
+      if (archived) return new Response(Buffer.from(archived));
       const cycle = cycles.find(item => Math.floor(artifactId / 10) === item.id);
       if (!cycle) return new Response(null, { status: 404 });
       if (cycle.httpStatus) return new Response(null, { status: cycle.httpStatus });
@@ -85,6 +107,29 @@ async function transport(cycles: readonly MarkerCycle[], base = baseSha, totalCo
   spyOn(Bun, "spawn").mockImplementation(((command: string[], options: Bun.SpawnOptions.OptionsObject<"pipe", "pipe", "pipe">) => command[0] === "gh" ? spawn([process.execPath, bridge, ...command.slice(1)], options) : spawn(command, options)) as typeof Bun.spawn);
   return { github: new HostedGitHub(validatePolicy(rawPolicy), "fixture-token"), requests };
 }
+
+test("local ZIP reads a verified bundle and rejects damaged, duplicated, unlisted or oversized entries", async () => {
+  const digest = (s: string) => createHash("sha256").update(s).digest("hex");
+  const proof = '{"checked":true}\n';
+  const cycle: HostedCycle = { id: 45 };
+  const identity = { schemaVersion: 1 as const, repository, baseSha, upstreamVersion: candidateVersion, releaseVersion: "0.10.0",
+    runId: "45", runAttempt: "1", headSha: "e".repeat(40) };
+  const manifest = JSON.stringify({ ...identity, semanticReview: "disabled", files: [{path: "proof.json", sha256: digest(proof)}] });
+  const first = ["candidate.json", manifest] as const, data = ["proof.json", proof] as const;
+  const fixture = await transport([cycle]);
+  const download = (zip: Uint8Array) => {
+    cycle.zipBytes = zip;
+    return fixture.github.download({ ...identity, artifactId: "45001", manifestSha256: digest(manifest) });
+  };
+  const output = await download(storedZip([first, data]));
+  cleanup.push(() => rm(dirname(output), { recursive: true, force: true }));
+  expect(await Bun.file(join(output, "proof.json")).text()).toBe(proof);
+  await expect(download(storedZip([first, data, data]))).rejects.toThrow("artifact-zip-invalid");
+  await expect(download(storedZip([first, data, ["extra.json", "{}"]]))).rejects.toThrow("artifact-zip-unlisted");
+  await expect(download(storedZip([first, ["proof.json", "changed"]]))).rejects.toThrow("artifact-hash-mismatch");
+  await expect(download(storedZip([["candidate.json", "x".repeat(1024 * 1024 + 1)]]))).rejects.toThrow("artifact-entry-too-large");
+  await expect(download(Buffer.from("invalid archive"))).rejects.toThrow("artifact-zip-invalid");
+});
 
 test("real HTTP artifact transport enforces persisted preparation budget and skips prepared bundles", async () => {
   const fixture = await transport([{ id: 101, extraArtifacts: 105 }, { id: 102 }]);

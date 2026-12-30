@@ -86,7 +86,7 @@ describe("renderCompatibility", () => {
     // Разное покрытие платформ не усредняется до одного числа.
     expect(section).not.toContain("| 18.8.7 | 419/419 | 419/419 | 419/419 |");
     expect(section).toContain("test/fixtures/host-snapshots/supported-hosts.json");
-    expect(section).toContain(".github/workflows/check.yml");
+    expect(section).toContain("docs/maintenance.md#выпуск");
   });
 
   test("неполное покрытие платформы блокирует таблицу", () => {
@@ -404,7 +404,7 @@ describe("renderTranslationUpdate: формат сводки", () => {
     const { changelogSection, report } = renderTranslationUpdate(makeInput());
     expect(changelogSection)
       .toContain("Покрытие: 18.8.7 419/419, 18.12.6 419/419.");
-    // GitHub Actions extracts one H2 section, so neither language may start another one.
+    // Release notes include one H2 section, so neither language may start another one.
     expect(changelogSection.match(/^## /gm)).toHaveLength(1);
     expect(changelogSection).toContain("No new translations were needed");
     expect(changelogSection).toContain("Coverage: 18.8.7 419/419, 18.12.6 419/419.");
