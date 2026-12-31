@@ -121,7 +121,10 @@ export async function semanticRuntimeFixture(versions: readonly string[] = ["18.
   }
   async function install() {
     await withInstallLock(() => {
-      const run = Bun.spawnSync(["bun","install","--ignore-scripts",`--registry=${registry}`,"--cache-dir",join(root,"cache")],{cwd:checkout,stdout:"pipe",stderr:"pipe",timeout:30_000});
+      const cacheDir = join(root, "cache");
+      const run = Bun.spawnSync(["bun", "install", "--ignore-scripts", `--registry=${registry}`, "--cache-dir", cacheDir], {
+        cwd: checkout, env: { ...process.env, BUN_INSTALL_CACHE_DIR: cacheDir }, stdout: "pipe", stderr: "pipe", timeout: 30_000,
+      });
       if (run.exitCode !== 0) throw new Error(run.stderr.toString());
     });
   }

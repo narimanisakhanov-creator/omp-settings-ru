@@ -246,10 +246,17 @@ function digest(bytes: string | Uint8Array): string {
  * Запуск Bun-процесса с общим сроком всего измерения: установка не ждёт без предела, а остаток бюджета
  * расходуется на следующий шаг, а не выдаётся каждому шагу заново.
  */
-function spawnBun(cwd: string, args: readonly string[], deadline: number): { code: number; stdout: string; stderr: string } {
+function spawnBun(cwd: string, args: readonly string[], deadline: number, cacheDir?: string): { code: number; stdout: string; stderr: string } {
   const remaining = deadline - Date.now();
   if (remaining <= 0) return { code: -1, stdout: "", stderr: "deadline" };
-  const child = Bun.spawnSync([process.execPath, ...args], { cwd, stdout: "pipe", stderr: "pipe", timeout: remaining });
+  const command = [process.execPath, ...args];
+  // Bun 1.4.4 on Windows can prefer the inherited cache to --cache-dir. A hard-linked
+  // candidate file must never become an input to the independent measurement install.
+  if (cacheDir) command.push("--cache-dir", cacheDir);
+  const child = Bun.spawnSync(command, {
+    cwd, stdout: "pipe", stderr: "pipe", timeout: remaining,
+    env: cacheDir ? { ...process.env, BUN_INSTALL_CACHE_DIR: cacheDir } : undefined,
+  });
   return { code: child.exitCode ?? -1, stdout: child.stdout.toString(), stderr: child.stderr.toString() };
 }
 
@@ -293,9 +300,9 @@ export async function expectedLock(input: {
     await writeFile(join(input.scratch, "package.json"), manifest, "utf8");
     // Затравка — базовый lock-файл: базовый граф посторонних зависимостей сохраняется.
     await writeFile(join(input.scratch, "bun.lock"), input.acceptedLock, "utf8");
-    const args = ["install", "--lockfile-only", "--ignore-scripts", "--cache-dir", input.cacheDir];
+    const args = ["install", "--lockfile-only", "--ignore-scripts"];
     if (input.registry) args.push(`--registry=${input.registry}`);
-    const generated = spawnBun(input.scratch, args, input.deadline);
+    const generated = spawnBun(input.scratch, args, input.deadline, input.cacheDir);
     if (generated.code !== 0) return { failure: "lock-generation-failed" };
     const lock = await readFile(join(input.scratch, "bun.lock"), "utf8").catch(() => undefined);
     if (lock === undefined) return { failure: "lock-generation-failed" };
@@ -481,7 +488,7 @@ export async function prepareToolRoot(input: {
     await writeFile(join(root, "package.json"), measurementManifest, "utf8");
     await writeFile(join(root, "bun.lock"), expectation.lock, "utf8");
 
-    const installArgs = ["install", "--frozen-lockfile", "--ignore-scripts", "--cache-dir", cacheDir];
+    const installArgs = ["install", "--frozen-lockfile", "--ignore-scripts"];
     if (input.registry) installArgs.push(`--registry=${input.registry}`);
     // The package manager is a machine-wide shared resource: two measurement roots installing at
     // the same time (parallel test files, or a real run beside one) make Bun fail intermittently.
@@ -497,7 +504,7 @@ export async function prepareToolRoot(input: {
     let installResult: { code: number } | undefined;
     try {
       for (let attempt = 0; attempt < 20; attempt++) {
-        installResult = spawnBun(root, installArgs, deadline);
+        installResult = spawnBun(root, installArgs, deadline, cacheDir);
         if (installResult.code === 0) break;
         await rm(cacheDir, { recursive: true, force: true });
         if (attempt < 19) await Bun.sleep(250);

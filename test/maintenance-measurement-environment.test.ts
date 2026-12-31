@@ -1,6 +1,6 @@
 import { describe, expect, onTestFinished, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,15 +37,18 @@ const HEAVY_TEST_DEADLINE = 90_000;
  * Синхронный запуск Bun: установка идёт в дочернем процессе, поэтому процесс реестра продолжает отвечать.
  * Просроченный ребёнок гасится по сроку, а не остаётся висеть после теста.
  */
-function run(args: readonly string[], cwd: string, timeout = INSTALL_DEADLINE): { code: number; stdout: string; stderr: string } {
-  const child = Bun.spawnSync(["bun", ...args], { cwd, stdout: "pipe", stderr: "pipe", timeout, killSignal: "SIGKILL" });
-  return { code: child.exitCode ?? -1, stdout: child.stdout.toString(), stderr: child.stderr.toString() };
-}
-
-/** Установка обязана завершиться успешно, иначе тест показывает фактический код и stderr, а не «что-то не так». */
-async function install(args: readonly string[], cwd: string, timeout = INSTALL_DEADLINE): Promise<void> {
-  const result = await withInstallLock(() => run(args, cwd, timeout));
-  if (result.code !== 0) throw new Error(`bun ${args.join(" ")}: код ${result.code}, stderr: ${result.stderr.trim()}`);
+function run(args: readonly string[], cwd: string, cacheDir: string, tempDir?: string, input?: Buffer): void {
+  const child = Bun.spawnSync(["bun", ...args], {
+    cwd, env: {
+      ...process.env, BUN_INSTALL_CACHE_DIR: cacheDir,
+      ...(tempDir && { TMPDIR: tempDir, TMP: tempDir, TEMP: tempDir }),
+    },
+    stdin: input ?? "ignore", stdout: "pipe", stderr: "pipe", timeout: INSTALL_DEADLINE, killSignal: "SIGKILL",
+  });
+  if (child.exitCode !== 0) {
+    if (args[0] === "-e") throw new Error(`prepareToolRoot: код ${child.exitCode}`);
+    throw new Error(`bun ${args[0]}: код ${child.exitCode}, stderr: ${child.stderr.toString().trim()}`);
+  }
 }
 
 function git(args: readonly string[], cwd: string): string {
@@ -273,7 +276,10 @@ async function fixture(): Promise<Fixture> {
   await mkdir(join(checkout, SNAPSHOT_DIR), { recursive: true });
   await writeFile(join(checkout, snapshotPath(HOST_VERSION, "win32")), JSON.stringify({ settings: {} }));
   // Базовый lock-файл — настоящий: его считает Bun по ответу реестра-фикстуры, а не тест.
-  await install(["install", "--lockfile-only", "--ignore-scripts", "--cache-dir", join(parent, "cache"), `--registry=${registry.url}`], checkout);
+  const cacheDir = join(parent, "cache");
+  await withInstallLock(() => run(
+    ["install", "--lockfile-only", "--ignore-scripts", "--cache-dir", cacheDir, `--registry=${registry.url}`], checkout, cacheDir,
+  ));
 
   git(["init", "-q", "-b", "main"], checkout);
   git(["add", "-A"], checkout);
@@ -607,6 +613,37 @@ describe("ожидаемый lock-файл и его сверка", () => {
 });
 
 describe("доверенный корень измерения", () => {
+  test("prepareToolRoot не пишет в унаследованный BUN_INSTALL_CACHE_DIR", async () => {
+    const fixtureValue = await fixture();
+    const before = await fixtureValue.requests();
+    expect(before.some(line => line.includes("/pi-coding-agent"))).toBe(false);
+    const inheritedCache = await tempRoot("inherited-cache");
+    const tempDir = await tempRoot("install-lock");
+    const root = join(await tempRoot("isolated"), "tools");
+    const options = {
+      checkout: fixtureValue.checkout, baseSha: fixtureValue.baseSha, root,
+      delta: deltaFor(fixtureValue), registry: fixtureValue.registry, deadlineMs: INSTALL_DEADLINE,
+    };
+    // Bun читает BUN_INSTALL_CACHE_DIR при старте, до вызова prepareToolRoot.
+    // Общую блокировку держит родитель: при таймауте ребёнок оставит только приватную.
+    await withInstallLock(() => run(["-e", `
+      import { prepareToolRoot } from "../scripts/maintenance/measurement-environment";
+      const prepared = await prepareToolRoot(JSON.parse(await Bun.stdin.text()));
+      if ("failure" in prepared) process.exit(1);
+    `], import.meta.dir, inheritedCache, tempDir, Buffer.from(JSON.stringify(options))));
+
+    const installed = join(root, "node_modules", fixtureValue.hostAlias);
+    expect(JSON.parse(await readFile(join(installed, "package.json"), "utf8"))).toMatchObject({
+      name: "@oh-my-pi/pi-coding-agent", version: fixtureValue.hostVersion,
+    });
+    expect(await readFile(join(installed, "config/all-settings.ts"), "utf8")).toBe(hostConfigModule(HOST_MARKER));
+    const requests = (await fixtureValue.requests()).slice(before.length);
+    expect(requests.some(line => ALLOWED_TARBALL.test(line) && line.includes("/pi-coding-agent/"))).toBe(true);
+    expect(await readdir(inheritedCache)).toEqual([]);
+    expect(existsSync(`${root}.cache`)).toBe(false);
+    await assertNoUnexpectedRequests(fixtureValue);
+  }, HEAVY_TEST_DEADLINE);
+
   test("корень собирается из принятого кода, а хост реально устанавливается и выгружается", async () => {
     const fixtureValue = await fixture();
     const root = join(await tempRoot("prep"), "tools");
