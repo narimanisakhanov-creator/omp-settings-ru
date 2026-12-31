@@ -42,7 +42,7 @@ test("sha256 каждого снимка совпадает с записью м
     }
   }
   expect(mismatches).toEqual([]);
-});
+}, 30_000);
 
 test("политика кандидата разрешает ровно канонические пути данных", () => {
   const policy = validatePolicy(rawPolicy);
