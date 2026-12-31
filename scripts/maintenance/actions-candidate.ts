@@ -55,7 +55,7 @@ export async function createCandidateWorktree(checkout: string, baseSha: string)
   return worktree;
 }
 export async function removeCandidateWorktree(checkout: string, worktree: string): Promise<void> {
-  git(checkout, ["worktree", "remove", "--force", worktree]);
+  git(checkout, ["-c", "core.longpaths=true", "worktree", "remove", "--force", worktree]);
   await rm(dirname(worktree), { recursive: true, force: true });
 }
 export async function applyCandidateData(root: string, worktree: string, candidate: Candidate): Promise<void> {

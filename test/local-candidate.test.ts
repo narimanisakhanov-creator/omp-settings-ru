@@ -1,9 +1,10 @@
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { afterEach, expect, mock, spyOn, test } from "bun:test";
+import { realpathSync } from "node:fs";
 import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import rawPolicy from "../maintenance.config.json";
 import type { BaselineSnapshot } from "../src/report";
 import { computeSourceHash } from "../src/source";
@@ -177,10 +178,11 @@ for (const stage of ["prepare", "recover"] as const) test(`${stage} runs with an
       expect(env.OMP_LOCAL_ACCEPTED_SHA).toBe(baseSha);
       expect(Object.keys(env).filter(key => /^(?:GH_|GITHUB_|MAINTENANCE_|PRIVATE_FIXTURE|OMP_LOCAL_GITLEAKS)/i.test(key))).toEqual([]);
       expect(JSON.stringify([env, args])).not.toContain(model.MAINTENANCE_API_KEY);
-      const home = await realpath(env.HOME!);
-      expect(dirname(home)).toBe(dirname(checkout));
-      expect(home).not.toBe(checkout);
-      expect(home).not.toBe(root);
+      const home = realpathSync.native(env.HOME!);
+      const physicalCheckout = realpathSync.native(checkout);
+      expect(dirname(home)).toBe(dirname(physicalCheckout));
+      expect(home).not.toBe(physicalCheckout);
+      expect(home).not.toBe(join(realpathSync.native(dirname(root)), basename(root)));
       for (const name of ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TMP", "TEMP", "PI_CODING_AGENT_DIR", "BUN_INSTALL_CACHE_DIR", "npm_config_cache"]) {
         const path = relative(home, env[name]!);
         expect(isAbsolute(path)).toBe(false);
@@ -262,7 +264,7 @@ test("a covered source reaches isolated verification without a model or a privat
     expect(stages).toEqual(["prepare", "translate", "verify"]);
     expect(network).not.toHaveBeenCalled();
     expect(head).toBe("b".repeat(40));
-    expect(dirname(workers[1]!.env.HOME!)).toBe(dirname(checkout));
+    expect(realpathSync.native(dirname(workers[1]!.env.HOME!))).toBe(realpathSync.native(dirname(checkout)));
     expect((await Bun.file(catalogFile(root)).json()).settings.mode.variants[0].observedIn).toEqual(["18.13.3", "18.13.4"]);
     const bundle = await validateBundle(root);
     expect(bundle.files.some(file => /(?:requests|responses)\.json/.test(file.path))).toBe(false);
@@ -411,10 +413,36 @@ test("the isolated worker reports only a fixed refusal for an invalid base, befo
     expect(await readdir(join(checkout, ".git"))).toEqual([]);
   });
 });
+test("the worker accepts Git's expanded Windows temp paths but still rejects a foreign origin", async () => {
+  await isolated(async (checkout, root) => {
+    const env: Record<string, string> = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null" };
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined && /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC)$/i.test(key)) env[key.toUpperCase()] = value;
+    }
+    const git = (...args: string[]) => {
+      const result = Bun.spawnSync(["git", ...args], { cwd: checkout, env });
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+      return result.stdout.toString().trim();
+    };
+    git("init", "--initial-branch=main", "--template=");
+    await writeFile(join(checkout, "package.json"), JSON.stringify(manifest));
+    git("add", "package.json");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "Accepted pin");
+    const sha = git("rev-parse", "HEAD");
+    git("update-ref", "refs/remotes/origin/main", sha);
+    git("remote", "add", "origin", `https://github.com/${policy.repository}.git`);
+    const prepare = () => prepareLocalCandidate(checkout, root, sha, "18.13.3", policy, async () => {}, {}, progressFor(root));
+    await expect(prepare()).rejects.toThrow(/^candidate-version-mismatch$/);
+    git("remote", "set-url", "origin", "https://example.invalid/other.git");
+    await expect(prepare()).rejects.toThrow(/^candidate-checkout-invalid$/);
+  });
+});
 test("preparation never writes inside a checkout, reuses existing output or accepts a linked worktree", async () => {
   await isolated(async (checkout, root) => {
     const prepare = (directory: string) => prepareLocalCandidate(checkout, directory, baseSha, "18.13.4", policy, async () => {}, {}, progressFor(root));
     await expect(prepare(join(checkout, "new"))).rejects.toThrow("candidate-root-invalid");
+    const physicalCheckout = realpathSync.native(checkout);
+    if (physicalCheckout !== checkout) await expect(prepare(join(physicalCheckout, "new"))).rejects.toThrow("candidate-root-invalid");
     await mkdir(root);
     await writeFile(join(root, "keep"), "user data");
     await expect(prepare(root)).rejects.toThrow("candidate-root-invalid");

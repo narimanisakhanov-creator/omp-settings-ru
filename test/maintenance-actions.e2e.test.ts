@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test, spyOn, mock } from "bun:test";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { candidatePaths, gitFile, parseCandidate, validateBundle, validateCandidateTree, writeBundleManifest, type Candidate } from "../scripts/maintenance/actions-bundle";
 import { HostedGitHub, parseMaintenanceBlock, maintenanceBody, validateOrigin } from "../scripts/maintenance/actions-github";
@@ -30,6 +30,31 @@ async function directory() { const root = await mkdtemp(join(tmpdir(), "hosted-a
 function git(cwd: string, ...args: string[]) { const p = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.test", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.test" } }); if (p.exitCode) throw new Error(p.stderr.toString()); return p.stdout.toString().trim(); }
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 function manifest(baseSha = "a".repeat(40), headSha?: string) { return { schemaVersion: 1 as const, repository: "narimanisakhanov-creator/omp-settings-ru", runId: "123", runAttempt: "2", baseSha, upstreamVersion: "18.9.0", releaseVersion: "0.6.0", semanticReview: "disabled" as const, ...(headSha ? { headSha } : {}), files: [] }; }
+
+test("removes a candidate worktree with long untracked dependency paths without changing Git config", async () => {
+  const root = await directory();
+  git(root, "init", "-q", "-b", "main");
+  git(root, "config", "--local", "core.longpaths", "false");
+  git(root, "commit", "--allow-empty", "-qm", "base");
+  const baseSha = git(root, "rev-parse", "HEAD");
+  const registrations = git(root, "worktree", "list", "--porcelain");
+  const worktree = await candidateValidation.createCandidateWorktree(root, baseSha);
+  const parent = dirname(worktree);
+  temporary.push(parent);
+  const dependency = join("node_modules", "dependency-" + "x".repeat(80));
+  const file = join(worktree, dependency, dependency, dependency, "index.js");
+  expect(file.length).toBeGreaterThan(300);
+  await mkdir(dirname(file), { recursive: true });
+  await writeFile(file, "export default 1;");
+  expect((await stat(file)).isFile()).toBe(true);
+
+  await candidateValidation.removeCandidateWorktree(root, worktree);
+  await expect(stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(stat(parent)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(git(root, "worktree", "list", "--porcelain")).toBe(registrations);
+  expect(git(root, "config", "--local", "--get", "core.longpaths")).toBe("false");
+  expect(git(root, "rev-parse", "HEAD")).toBe(baseSha);
+}, 30000);
 
 describe("prepareCandidate re-exports the target support window", () => {
   function snapshot(version: string, platform: string, values: string[]): BaselineSnapshot {

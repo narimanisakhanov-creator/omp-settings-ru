@@ -99,16 +99,19 @@ export async function nextLocalVersion(manifest: unknown, support: unknown): Pro
   return next;
 }
 
-function localPaths(checkout: string, root: string, existing: boolean, temp = realpathSync(tmpdir())): { checkout: string; root: string } {
+// Git for Windows expands 8.3 temp paths that Bun's realpathSync can preserve.
+const canonicalPath = process.platform === "win32" ? realpathSync.native : realpathSync;
+
+function localPaths(checkout: string, root: string, existing: boolean, temp = canonicalPath(tmpdir())): { checkout: string; root: string } {
   if (!isAbsolute(checkout) || !lstatSync(checkout).isDirectory()) throw new Refusal("candidate-checkout-invalid");
-  checkout = realpathSync(checkout);
+  checkout = canonicalPath(checkout);
   const parts = relative(temp, checkout).split(sep);
   if (parts.length !== 2 || !/^omp-local-tick-[A-Za-z0-9_-]+$/.test(parts[0]!) || parts[1] !== "checkout" ||
       !lstatSync(join(checkout, ".git"), { throwIfNoEntry: false })?.isDirectory()) throw new Refusal("candidate-checkout-invalid");
   if (!isAbsolute(root)) throw new Refusal("candidate-root-invalid");
   const stat = lstatSync(root, { throwIfNoEntry: false });
   if (existing ? !stat?.isDirectory() : stat !== undefined) throw new Refusal("candidate-root-invalid");
-  root = existing ? realpathSync(root) : join(realpathSync(dirname(root)), basename(root));
+  root = existing ? canonicalPath(root) : join(canonicalPath(dirname(root)), basename(root));
   for (const path of [relative(checkout, root), relative(root, checkout)]) {
     if (!isAbsolute(path) && path !== ".." && !path.startsWith(`..${sep}`)) throw new Refusal("candidate-root-invalid");
   }
@@ -234,11 +237,11 @@ function isWorkerReason(reason: unknown): reason is string {
 
 async function runWorker(args: readonly string[]): Promise<string> {
   const [flag, stage, directory, baseSha, version, runId] = args;
-  const home = realpathSync(process.cwd());
+  const home = canonicalPath(process.cwd());
   const tick = dirname(home);
   if (args.length !== 6 || flag !== "--candidate-worker" || (stage !== "prepare" && stage !== "verify" && stage !== "recover") ||
       !directory || !baseSha || !/^[a-f0-9]{40}$/.test(baseSha) || !version || !stableVersion.test(version) || !runId || !/^[1-9]\d{0,19}$/.test(runId) ||
-      !/^profile-[A-Za-z0-9_-]+$/.test(basename(home)) || relative(realpathSync(tmpdir()), home) || !process.env.OMP_LOCAL_ACCEPTED_SHA) throw new Refusal("candidate-origin-invalid");
+      !/^profile-[A-Za-z0-9_-]+$/.test(basename(home)) || relative(canonicalPath(tmpdir()), home) || !process.env.OMP_LOCAL_ACCEPTED_SHA) throw new Refusal("candidate-origin-invalid");
   // tmpdir() in this process is deliberately inside the tick. The controller checked its own
   // tmpdir before creating this sibling of checkout; recheck the sibling and its real .git here.
   const { checkout, root } = localPaths(join(tick, "checkout"), directory, stage !== "prepare", dirname(tick));
