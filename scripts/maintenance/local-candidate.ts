@@ -203,7 +203,8 @@ async function isolatedStage(stage: WorkerStage, checkout: string, root: string,
     OMP_LOCAL_ACCEPTED_SHA: anchor,
   });
   let result: unknown;
-  const deadline = AbortSignal.timeout(policy.deadlinesMs.verification);
+  // Verification runs both the build checks and independent validation of the sealed candidate.
+  const deadline = AbortSignal.timeout(stage === "verify" ? policy.deadlinesMs.release : policy.deadlinesMs.verification);
   const child = Bun.spawn([process.execPath, "--no-install", "--no-env-file", import.meta.path, "--candidate-worker", stage, root, baseSha, version, runId], {
     cwd: home, env, stdin: "ignore", stdout: "ignore", stderr: "ignore", signal: deadline, killSignal: "SIGKILL",
     ipc(message: unknown, worker) {
