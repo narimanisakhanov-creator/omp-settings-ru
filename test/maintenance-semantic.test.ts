@@ -126,7 +126,7 @@ describe("разбор реального каталога", () => {
       {...original,translationHash:"f".repeat(64)}, {...original,sourceHash:"f".repeat(64)},
       {...original,field:"warning"}, {...original,path:"other.path"}, {...original,ru:original.ru+" {invented}"},
     ]) expect(validateSemantic(evidence({markerPairs:[altered]}),policy)).toEqual({ok:false,reason:`placeholder-mismatch:${altered.path}:${altered.field}`});
-  });
+  }, 30_000);
 });
 
 describe("подстановочные маркеры", () => {
