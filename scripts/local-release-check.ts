@@ -224,7 +224,7 @@ async function verify(checkout: string, staging: string, scratch: string, commit
   const pinned = await prepareHost(scratch, release.hostVersion);
   if (!alreadyVerified) {
     await verifyHost(scratch, release.hostVersion, pinned);
-    await runVerificationCheck(checkout, deadlines.verification, {
+    await runVerificationCheck(checkout, deadlines.checks, {
       ...env, OMP_UPDATER_EXECUTABLE: pinned.executable, OMP_UPDATER_HOST_VERSION: release.hostVersion,
     }, "local");
     cleanTree(checkout, commitSha, env, true);

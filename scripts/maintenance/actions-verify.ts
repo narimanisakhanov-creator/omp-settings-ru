@@ -225,7 +225,9 @@ export async function verifyCandidate(
     const executable = join(nativeRoot, process.platform === "win32" ? "omp.exe" : "omp");
     await writeFile(executable, bytes, { flag: "wx", mode: 0o700 });
     step("build-smoke");
-    await runVerificationCheck(worktree, policy.deadlinesMs.verification, {
+    // The local check runs the entire manifest chain, not a single verification command.
+    const checkTimeout = mode === "local" ? policy.deadlinesMs.checks : policy.deadlinesMs.verification;
+    await runVerificationCheck(worktree, checkTimeout, {
       OMP_UPDATER_EXECUTABLE: executable, OMP_UPDATER_HOST_VERSION: candidate.upstreamVersion,
     }, mode);
     step("commit-proof");
