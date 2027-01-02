@@ -6,7 +6,7 @@
 <p align="center">
 <a href="https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest"><img src="https://img.shields.io/github/v/release/narimanisakhanov-creator/omp-settings-ru?label=release&color=bd3a80" alt="Release"></a>
 <!-- omp-badges:start -->
-<img src="https://img.shields.io/badge/OMP-19.8.15--19.9.0-8a2be2" alt="OMP 19.8.15, 19.8.16, 19.9.0">
+<img src="https://img.shields.io/badge/OMP-19.8.16--19.9.1-8a2be2" alt="OMP 19.8.16, 19.9.0, 19.9.1">
 <!-- omp-badges:end -->
 <!-- omp-coverage:start -->
 <img src="https://img.shields.io/badge/перевод-552%2F552_(100%25)-brightgreen" alt="Покрытие каталога 552/552">
@@ -66,9 +66,9 @@ omp plugin install omp-settings-ru@omp-settings-ru
 
 | OMP | Windows | Linux | macOS |
 | --- | ---: | ---: | ---: |
-| 19.8.15 | 549/549 | 549/549 | 549/549 |
 | 19.8.16 | 550/550 | 550/550 | 550/550 |
 | 19.9.0 | 552/552 | 552/552 | 552/552 |
+| 19.9.1 | 552/552 | 552/552 | 552/552 |
 
 Для установленной версии сверяйтесь с [выпуском](https://github.com/narimanisakhanov-creator/omp-settings-ru/releases/latest). Вне таблицы полное покрытие не гарантируется.
 [Манифест](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/test/fixtures/host-snapshots/supported-hosts.json) · [Проверки выпуска](https://github.com/narimanisakhanov-creator/omp-settings-ru/blob/main/docs/maintenance.md#выпуск) · [Как проверяется панель](CONTRIBUTING.md#матрица-и-peer-диапазон)
