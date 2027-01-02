@@ -8,6 +8,7 @@ import { checkPublisher, cloneAccepted, pushReleaseRefs, releaseRefs, requireRel
 import { runVerificationCheck } from "../scripts/maintenance/actions-verify";
 import { runTrusted } from "../scripts/maintenance/actions-candidate";
 import { withOwnedTemp } from "../scripts/owned-temp";
+import { downloadReleaseAsset, runGh } from "../scripts/marketplace-catalog";
 import { fixtureGit } from "./maintenance-runtime-fixture";
 
 const base = "b".repeat(40), head = "a".repeat(40);
@@ -73,13 +74,14 @@ test("verification subprocesses do not receive controller capabilities, credenti
   await writeFile(join(root, "package.json"), JSON.stringify({scripts:{check:"bun verify.ts"}}));
   await writeFile(join(root, "verify.ts"), `
     const env = process.env;
-    if (env.OMP_LOCAL_ACCEPTED_SHA || env.OMP_LOCAL_GITLEAKS || env.MAINTENANCE_API_KEY || env.GH_TOKEN || env.GIT_CONFIG_COUNT ||
+    if (Object.keys(env).some(name => /^OMP_LOCAL_/i.test(name)) || env.MAINTENANCE_API_KEY || env.GH_TOKEN || env.GIT_CONFIG_COUNT ||
         env.GIT_CONFIG_NOSYSTEM !== "1" || !env.GIT_CONFIG_GLOBAL) process.exit(1);
     const probe = Bun.spawnSync(["git", "config", "--get", "user.name"], {env, cwd: process.cwd(), stdout: "pipe", stderr: "pipe"});
     if (probe.exitCode !== 1 || probe.stdout.length || probe.stderr.length) process.exit(2);
     await Bun.write("proof", env.GIT_CONFIG_GLOBAL);
   `);
-  const inputs = {OMP_LOCAL_ACCEPTED_SHA: base, OMP_LOCAL_GITLEAKS: "fixture", MAINTENANCE_API_KEY: "never-forward", GH_TOKEN:"private", GIT_CONFIG_COUNT:"2"};
+  const inputs = {OMP_LOCAL_ACCEPTED_SHA: base, OMP_LOCAL_GITLEAKS: "fixture", MAINTENANCE_API_KEY: "never-forward", GH_TOKEN:"private", GIT_CONFIG_COUNT:"2",
+    OMP_LOCAL_CACHE_SECRET: "fixture", OMP_LOCAL_CACHE_DIR: root, OMP_LOCAL_PROGRESS_DIR: root, OMP_LOCAL_INSTALLATION_ID: "fixture"};
   const original = Object.entries(inputs).map(([key]) => [key, process.env[key]] as const);
   try {
     Object.assign(process.env, inputs);
@@ -94,6 +96,41 @@ test("verification subprocesses do not receive controller capabilities, credenti
   }
 }));
 
+test("local GitHub metadata and asset calls receive no signing credentials, paths or model secret", async () => {
+  const inputs = { OMP_LOCAL_ACCEPTED_SHA: base, OMP_LOCAL_CACHE_SECRET: "fixture", OMP_LOCAL_PROGRESS_DIR: "private", GH_TOKEN: "private", MAINTENANCE_API_KEY: "private" };
+  const prior = Object.keys(inputs).map(key => [key, process.env[key]] as const);
+  const transport = spyOn(Bun, "spawnSync").mockImplementation(((args: string[], options: { env: Record<string, string> }) => {
+    expect(args.slice(0, 2)).toEqual(["gh", "api"]);
+    expect(Object.keys(options.env).filter(k => /^(?:OMP_LOCAL_|MAINTENANCE_|GH_TOKEN$|GITHUB_TOKEN$)/i.test(k))).toEqual([]);
+    return { exitCode: 0, stdout: Buffer.from("proof") };
+  }) as unknown as typeof Bun.spawnSync);
+  try {
+    Object.assign(process.env, inputs);
+    expect(runGh(["user"])).toBe("proof");
+    expect(await downloadReleaseAsset(REPOSITORY, 123)).toEqual(new Uint8Array(Buffer.from("proof")));
+  } finally {
+    transport.mockRestore();
+    for (const [key, value] of prior) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  }
+});
+
+test("only unambiguous registry transport failures get a retryable install refusal", () => withOwnedTemp("network-", async cwd => {
+  const original = process.env.OMP_LOCAL_ACCEPTED_SHA;
+  let diagnostic = "error: ECONNRESET downloading a package";
+  const transport = spyOn(Bun, "spawn").mockImplementation((() => ({ stdout: new Response("").body, stderr: new Response(diagnostic).body, exited: Promise.resolve(1) })) as unknown as typeof Bun.spawn);
+  try {
+    process.env.OMP_LOCAL_ACCEPTED_SHA = base;
+    const args = ["bun", "install", "--frozen-lockfile", "--ignore-scripts"];
+    await expect(runTrusted(cwd, args, 5_000)).rejects.toThrow(/^registry-network-unavailable$/);
+    diagnostic = "error: integrity failure after ECONNRESET";
+    await expect(runTrusted(cwd, args, 5_000)).rejects.toThrow(/^trusted-command-failed$/);
+  } finally {
+    transport.mockRestore();
+    if (original === undefined) delete process.env.OMP_LOCAL_ACCEPTED_SHA; else process.env.OMP_LOCAL_ACCEPTED_SHA = original;
+  }
+}));
 test("merged but unpublished and interrupted pushes recover before any new translation", async () => {
   const plan = (main: string, version: string, state?: LocalState) => planLocalTick(main, version, served, state, noLookup, now, false);
   expect((await plan(head, "0.10.0")).decision).toBe("resume");
@@ -132,6 +169,66 @@ test("new candidate is one minor, not a version guessed from latest; a failed tr
   expect((await planLocalTick(base, served.version, served, twice, fresh, now, true)).decision).toBe("prepare");
 });
 
+test("a technical commit after preflight pins the paid version but cannot reuse a head built on its parent", async () => {
+  const failed = failureState({ ...verified, stage: "check", runId: "123", ledger: "c".repeat(64) }, "release-github-response-invalid", now);
+  const replacement = "d".repeat(40);
+  const live = { ...served, sha: replacement };
+  expect(await planLocalTick(replacement, served.version, live, failed, noLookup, now, false))
+    .toMatchObject({ decision: "cooldown", version: verified.version, reason: failed.reason });
+  expect(await planLocalTick(replacement, served.version, live, failed, async pinned => pinned ?? "19.9.1", failed.retryAt!, false))
+    .toEqual({ decision: "prepare", version: verified.version, candidateVersion: "19.9.0" });
+  for (const stage of ["push", "publish"] as const) {
+    for (const localVersion of [served.version, verified.version]) {
+      await expect(planLocalTick(replacement, localVersion, live, { ...failed, stage }, noLookup, failed.retryAt!, true))
+        .rejects.toThrow("local-release-ref-mismatch");
+    }
+  }
+});
+
+test("signed retries recheck live companions and native assets without selecting a newer version", async () => {
+  const signed = { ...candidate, runId: "123", ledger: "c".repeat(64), bundleHash: "a".repeat(64) };
+  for (const [main, state, decision] of [
+    [base, signed, "prepare"],
+    [head, signed, "prepare"],
+    [base, { ...signed, stage: "check", headSha: head }, "recover"],
+  ] as const) {
+    const retry = (lookup: (pinned?: string) => Promise<string | undefined>) =>
+      planLocalTick(main, served.version, { ...served, sha: main }, state, lookup, now, false);
+    for (const reason of ["companion-package-unavailable", "native-asset-invalid"]) {
+      await expect(retry(async pinned => {
+        if (pinned !== "19.9.0") return "19.9.1";
+        throw new Error(reason);
+      })).rejects.toThrow(reason);
+    }
+    await expect(retry(async () => "19.9.1")).rejects.toThrow("local-release-identity-mismatch");
+    expect(await retry(async pinned => pinned)).toEqual({ decision, version: "0.10.0", candidateVersion: "19.9.0" });
+  }
+  const unknown = failureState(signed, "model-result-unconfirmed", now);
+  expect((await planLocalTick(base, served.version, served, unknown, noLookup, now, true)).decision).toBe("blocked");
+});
+
+test("only explicit transport refusals get one ordinary retry; auth, ambiguous billing and integrity stay blocked", () => {
+  for (const reason of ["github-network-unavailable", "registry-network-unavailable", "github-http-503", "github-http-429", "marketplace-github-api-failed:dns"]) {
+    const first = failureState({...candidate, stage: "verify"}, reason, now);
+    expect(first).toMatchObject({failures: 1, retryAt: now + 3_600_000});
+    const second = failureState(first, reason, first.retryAt!);
+    expect(second.failures).toBe(2);
+    expect(second.retryAt).toBeUndefined();
+  }
+  for (const reason of ["model-http-503", "model-http-408", "github-http-403", "github-network-unavailable:extra", "verify-failed", "prepare-failed:install:Error", "marketplace-github-api-failed:tls"]) {
+    expect(failureState(candidate, reason, now).retryAt).toBeUndefined();
+  }
+});
+test("a technical commit cannot reset a denial, a spent budget or an unconfirmed legacy model payment", async () => {
+  const next = async () => candidate.candidateVersion;
+  const retry = (previous: LocalState, manual = false) => planLocalTick(head, served.version, {...served, sha: head}, previous, next, now, manual);
+  expect(await retry(failureState(candidate, "model-http-402", now))).toMatchObject({decision: "cooldown"});
+  const blocked = failureState({...candidate, stage: "verify"}, "verify-test-exit-1", now);
+  expect(await retry(blocked)).toMatchObject({decision: "blocked", reason: "verify-test-exit-1"});
+  expect(await retry(blocked, true)).toMatchObject({decision: "prepare"});
+  expect(await retry(failureState(candidate, "model-result-unconfirmed", now), true)).toMatchObject({decision: "blocked"});
+  expect(await retry(candidate, true)).toMatchObject({decision: "blocked", reason: "preparation-interrupted"});
+});
 test("manual and scheduled invocations share an exclusive checkpoint and do not trust a foreign main or bundle path", async () => {
   const root = await mkdtemp(join(tmpdir(), "local-state-"));
   try {
@@ -141,6 +238,9 @@ test("manual and scheduled invocations share an exclusive checkpoint and do not 
     });
     const state = await readLocalState(root);
     expect(state).toEqual(verified);
+    await expect(saveLocalState(root, { ...verified, receiptAnchor: base })).rejects.toThrow("local-state-invalid");
+    await expect(saveLocalState(root, { ...verified, runId: "123", receiptAnchor: "HEAD" })).rejects.toThrow("local-state-invalid");
+    expect(await readLocalState(root)).toEqual(verified);
     requireAcceptedBase(base, head, state);
     expect(() => requireAcceptedBase(base, "c".repeat(40), state)).toThrow("local-controller-update-required");
     expect(() => requireAcceptedBase(base, head, { ...verified, stage: "check" })).toThrow("local-controller-update-required");

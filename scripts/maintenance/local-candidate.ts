@@ -1,16 +1,22 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { mkdtemp } from "node:fs/promises";
+import { cp, mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import config from "../../maintenance.config.json";
 import { fixedHostAssetName, selectFixedHostAsset } from "../ci/prepare-host";
+import { sha256Bytes } from "../marketplace-catalog";
+import { removeOwnedTemp } from "../owned-temp";
+import { cacheWorkerEnv } from "./local-cache-seal";
+import { progress as report } from "./local-progress";
+import { publishStage, readStage, type CandidateStage, type StageCursor } from "./local-state";
 import { git, stableVersion, validateBundle, writeBundleManifest, type Candidate } from "./actions-bundle";
-import { prepareCandidate, PreparationError, validatePublishedCandidate } from "./actions-candidate";
+import { applyCandidateData, completeSupport, createCandidateWorktree, prepareCandidate, PreparationError, removeCandidateWorktree, validatePublishedCandidate } from "./actions-candidate";
+import { approvedDelta, dispose, exportHostSnapshot, hostAliasOf, prepareToolRoot } from "./measurement-environment";
 import { isLocalCheckFailure, verifyCandidate } from "./actions-verify";
 import { CATALOG_PATH, parseCatalogJSON } from "./catalog";
 import type { ControllerPolicy } from "./contracts";
 import { asRecord, parseStrictJSON, readPath } from "./json";
-import { ModelRequestError, requestModelJSON } from "./model";
+import { ModelRequestError, requestModelJSON, type ModelMessage, type ModelReservation } from "./model";
 import { SNAPSHOT_PLATFORMS, validateSupportedHostsManifest } from "./paths";
 import { compareVersions, GIT_NULL_CONFIG, validatePolicy } from "./policy";
 import { openTranslations, type TranslationCache } from "./local-translations";
@@ -23,9 +29,11 @@ const METADATA_LIMIT = 32 * 1024 * 1024;
 const REPOSITORY = "narimanisakhanov-creator/omp-settings-ru";
 const MODEL_NAMES = ["MAINTENANCE_API_KEY", "MAINTENANCE_BASE_URL", "MAINTENANCE_MODEL"] as const;
 type Model = Readonly<Record<string, string | undefined>>;
-type Progress = { root: string; retryBlocked: boolean; paused: () => Promise<boolean> };
-type Stage = "prepare" | "translate" | "verify";
-type WorkerStage = "prepare" | "verify" | "recover";
+type Progress = {
+  root: string; retryBlocked: boolean; paused: () => Promise<boolean>;
+  checkpoint?: StageCursor & { ledger: string; from?: string; proveIntermediate?: (base: string) => void };
+};
+type WorkerStage = "prepare" | "verify" | "recover" | "refresh";
 const workerPolicy = validatePolicy(config);
 
 // Only fixed codes leave this module. In particular, do not propagate a cause containing paths,
@@ -33,7 +41,7 @@ const workerPolicy = validatePolicy(config);
 class Refusal extends Error {}
 function failure(error: unknown, fallback: string): Error {
   if (error instanceof Refusal || error instanceof PreparationError || error instanceof ModelRequestError) return new Error(error.message);
-  if (error instanceof Error && (isLocalCheckFailure(error.message) || /^(?:github-http-[1-5]\d\d|native-release-unavailable)$/.test(error.message))) return new Error(error.message);
+  if (error instanceof Error && (isLocalCheckFailure(error.message) || /^(?:github-http-[1-5]\d\d|native-release-unavailable|(?:github|registry)-network-unavailable)$/.test(error.message))) return new Error(error.message);
   return new Error(fallback);
 }
 
@@ -84,9 +92,19 @@ export async function nextLocalVersion(manifest: unknown, support: unknown): Pro
   }
   const next = pendingWindowVersions(target, pinned).find(version => !active.has(version));
   if (!next) return undefined;
-  for (const name of ["pi-coding-agent", "pi-natives", "pi-tui", "pi-utils"]) {
-    const companion = await publicMetadata(`${NPM}${name}/${next}`, "companion");
-    if (asRecord(companion)?.version !== next || !readPath(companion, "dist", "integrity")?.trim()) throw new Refusal("companion-package-invalid");
+  await confirmLocalVersion(next);
+  return next;
+}
+
+/** A pinned version skips selection, never live checks of its release inputs. */
+export async function confirmLocalVersion(next: string): Promise<void> {
+  if (!stableVersion.test(next)) throw new Refusal("candidate-version-invalid");
+  for (const pair of [["pi-coding-agent", "pi-natives"], ["pi-tui", "pi-utils"]]) {
+    const companions = await Promise.allSettled(pair.map(name => publicMetadata(`${NPM}${name}/${next}`, "companion")));
+    for (const companion of companions) {
+      if (companion.status === "rejected") throw companion.reason;
+      if (asRecord(companion.value)?.version !== next || !readPath(companion.value, "dist", "integrity")?.trim()) throw new Refusal("companion-package-invalid");
+    }
   }
   const release = await publicMetadata(`https://api.github.com/repos/can1357/oh-my-pi/releases/tags/v${next}`, "native");
   const assets = asRecord(release)?.assets;
@@ -96,7 +114,6 @@ export async function nextLocalVersion(manifest: unknown, support: unknown): Pro
     try { selectFixedHostAsset(release, next, platform, "x64"); }
     catch { throw new Refusal("native-asset-invalid"); }
   }
-  return next;
 }
 
 // Git for Windows expands 8.3 temp paths that Bun's realpathSync can preserve.
@@ -143,7 +160,7 @@ async function readBundle(root: string, baseSha: string, version: string, policy
   return candidate;
 }
 
-async function translate(root: string, candidate: Candidate, model: Model, progress: Progress): Promise<void> {
+async function translate(root: string, candidate: Candidate, model: Model, progress: Progress, beforeRequest: () => Promise<void>): Promise<void> {
   let step = "input";
   let cache: TranslationCache | undefined;
   try {
@@ -156,15 +173,12 @@ async function translate(root: string, candidate: Candidate, model: Model, progr
     const review = asRecord(parseStrictJSON(await Bun.file(reviewPath).text()));
     if (!review || !Array.isArray(review.variants)) throw new Error("variant-review-manifest-invalid");
     step = "translate";
-    cache = openTranslations(progress.root, candidate.baseSha, candidate.upstreamVersion, progress.retryBlocked);
-    const beforeAttempt = async () => {
-      if (await progress.paused()) throw new Refusal("maintenance-paused");
-    };
+    cache = openTranslations(progress.root, candidate.baseSha, candidate.upstreamVersion, progress.retryBlocked, progress.checkpoint);
     const result = await translateCandidate({
       candidateVersion: candidate.upstreamVersion, snapshots, catalog, progress: cache.progress,
-      async request(messages) {
+      async request(messages: readonly ModelMessage[], reservation: ModelReservation) {
         if (MODEL_NAMES.some(name => process.env[name] !== undefined)) throw new Refusal("candidate-environment-invalid");
-        const response = await requestModelJSON(messages, { config: model, beforeAttempt });
+        const response = await requestModelJSON(messages, { config: model, beforeAttempt: beforeRequest, reservation });
         const key = model.MAINTENANCE_API_KEY;
         if (key && JSON.stringify(response.value).includes(JSON.stringify(key).slice(1, -1))) throw new Refusal("model-response-unsafe");
         return response;
@@ -178,6 +192,7 @@ async function translate(root: string, candidate: Candidate, model: Model, progr
     await writeBundleManifest(root, candidate);
   } catch (error) {
     if (error instanceof ModelRequestError || error instanceof Refusal) throw error;
+    if (error instanceof Error && error.message === "model-result-unconfirmed") throw new Refusal(error.message);
     const code = error instanceof Error && /^(translation-(?:cache-invalid|attempts-exhausted|technical-literal-mismatch|marker-mismatch|input-invalid|missing|response-(?:invalid|fields|warning|options|option-keys|option)))(?=:|$)/.exec(error.message)?.[1];
     throw new Refusal(`translate-failed:${step}:${code || "Error"}`);
   } finally { cache?.close(); }
@@ -185,9 +200,11 @@ async function translate(root: string, candidate: Candidate, model: Model, progr
 
 // Measurement, worktree and commit helpers also launch processes without an explicit env. Give
 // their entire process tree a fresh profile instead of mutating the controller's process.env.
-async function isolatedStage(stage: WorkerStage, checkout: string, root: string, baseSha: string, version: string, runId: string, policy: ControllerPolicy): Promise<string> {
+async function isolatedStage(stage: WorkerStage, checkout: string, root: string, baseSha: string, version: string, runId: string,
+  policy: ControllerPolicy, checkpoint?: string, signer = process.env.OMP_LOCAL_ACCEPTED_SHA): Promise<string> {
   const anchor = process.env.OMP_LOCAL_ACCEPTED_SHA;
-  if (!anchor || !/^[a-f0-9]{40}$/.test(anchor) || !Bun.deepEquals(policy, workerPolicy)) throw new Refusal("candidate-origin-invalid");
+  if (!anchor || !/^[a-f0-9]{40}$/.test(anchor) || !signer || !/^[a-f0-9]{40}$/.test(signer) ||
+      !Bun.deepEquals(policy, workerPolicy)) throw new Refusal("candidate-origin-invalid");
   const home = await mkdtemp(join(dirname(checkout), "profile-"));
   const env: Record<string, string> = {};
   for (const key of Object.keys(process.env)) {
@@ -202,10 +219,18 @@ async function isolatedStage(stage: WorkerStage, checkout: string, root: string,
     GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: GIT_NULL_CONFIG, GIT_NO_REPLACE_OBJECTS: "1",
     OMP_LOCAL_ACCEPTED_SHA: anchor,
   });
+  for (const key of ["OMP_LOCAL_CACHE_DIR", "OMP_LOCAL_PROGRESS_DIR", "OMP_LOCAL_INSTALLATION_ID"]) {
+    const value = process.env[key];
+    if (value) env[key] = value;
+  }
+  Object.assign(env, cacheWorkerEnv());
   let result: unknown;
   // Verification runs both the build checks and independent validation of the sealed candidate.
   const deadline = AbortSignal.timeout(stage === "verify" ? policy.deadlinesMs.release : policy.deadlinesMs.verification);
-  const child = Bun.spawn([process.execPath, "--no-install", "--no-env-file", import.meta.path, "--candidate-worker", stage, root, baseSha, version, runId], {
+  // The installation anchor remains the live trust root; the authenticated
+  // bundle signer is separate and never replaces OMP_LOCAL_ACCEPTED_SHA.
+  const flags = checkpoint ? ["--checkpoint-worker", checkpoint, signer] : ["--candidate-worker"];
+  const child = Bun.spawn([process.execPath, "--no-install", "--no-env-file", import.meta.path, ...flags, stage, root, baseSha, version, runId], {
     cwd: home, env, stdin: "ignore", stdout: "ignore", stderr: "ignore", signal: deadline, killSignal: "SIGKILL",
     ipc(message: unknown, worker) {
       result = message;
@@ -226,8 +251,8 @@ const workerReasons: Readonly<Record<string, true>> = {
   "candidate-origin-invalid": true, "candidate-checkout-invalid": true, "candidate-environment-invalid": true,
   "candidate-root-invalid": true, "candidate-version-mismatch": true, "candidate-head-missing": true,
   "candidate-bundle-invalid": true, "candidate-repository-mismatch": true, "candidate-base-mismatch": true,
-  "candidate-validation-failed": true, "accepted-pin-invalid": true, "accepted-version-invalid": true,
-  "native-release-unavailable": true, "verify-failed": true,
+  "candidate-validation-failed": true, "candidate-source-drift": true, "accepted-pin-invalid": true, "accepted-version-invalid": true,
+  "native-release-unavailable": true, "verify-failed": true, "github-network-unavailable": true, "registry-network-unavailable": true,
 };
 function isWorkerReason(reason: unknown): reason is string {
   if (typeof reason !== "string") return false;
@@ -236,11 +261,40 @@ function isWorkerReason(reason: unknown): reason is string {
   return !!detail && /^(?:ENOENT|EACCES|EPERM|EISDIR|ENOTDIR|EEXIST|ENOSPC|EMFILE|ENAMETOOLONG|EIO|ERR_INVALID_ARG_TYPE|ERR_OUT_OF_RANGE|(?:Syntax|Type|Range)?Error|unclassified|retained-source-drift:\d+\.\d+\.\d+-(?:win32|darwin|linux))$/.test(detail);
 }
 
+// A cross-day payment needs live source identities, not just an authentic old manifest.
+// Re-export the admitted graph in an isolated worker without changing the paid input.
+async function refreshInputs(checkout: string, root: string, candidate: Candidate): Promise<void> {
+  const worktree = await createCandidateWorktree(checkout, candidate.baseSha);
+  const deadlineMs = workerPolicy.deadlinesMs.verification;
+  try {
+    await applyCandidateData(root, worktree, candidate);
+    const versions = await completeSupport(worktree, candidate);
+    const approved = approvedDelta(parseStrictJSON(git(checkout, ["show", `${candidate.baseSha}:package.json`])),
+      parseStrictJSON(await Bun.file(join(worktree, "package.json")).text()), candidate.upstreamVersion);
+    if ("failure" in approved) throw new Refusal("candidate-validation-failed");
+    const measured = await prepareToolRoot({checkout: worktree, baseSha: candidate.baseSha, root: join(tmpdir(), "refresh"), delta: approved.delta, deadlineMs});
+    if ("failure" in measured) throw new Error(measured.failure);
+    try {
+      const snapshots = asRecord(parseStrictJSON(await Bun.file(join(root, "input.json")).text()))?.snapshots;
+      if (!Array.isArray(snapshots) || snapshots.length !== versions.length * SNAPSHOT_PLATFORMS.length) throw new Refusal("candidate-bundle-invalid");
+      let index = 0;
+      for (const version of versions) for (const platform of SNAPSHOT_PLATFORMS) {
+        const live = await exportHostSnapshot({root: measured.root, alias: hostAliasOf(version), version, platform, lock: measured.lock, deadlineMs});
+        if ("failure" in live) throw new Error(live.failure);
+        if (!Bun.deepEquals(snapshotValue(live.snapshot, version, platform), snapshotValue(snapshots[index++], version, platform))) throw new Refusal("candidate-source-drift");
+      }
+    } finally { await dispose(measured.root); }
+  } finally { await removeCandidateWorktree(checkout, worktree); }
+}
+
 async function runWorker(args: readonly string[]): Promise<string> {
-  const [flag, stage, directory, baseSha, version, runId] = args;
+  const checkpoint = args[0] === "--checkpoint-worker";
+  const signer = checkpoint ? args[2] : undefined;
+  const [stage, directory, baseSha, version, runId] = args.slice(checkpoint ? 3 : 1);
   const home = canonicalPath(process.cwd());
   const tick = dirname(home);
-  if (args.length !== 6 || flag !== "--candidate-worker" || (stage !== "prepare" && stage !== "verify" && stage !== "recover") ||
+  if ((checkpoint ? args.length !== 8 || !signer || !/^[a-f0-9]{40}$/.test(signer) || (stage === "prepare" ? args[1] !== "new" : !/^[a-f0-9]{64}$/.test(args[1]!))
+      : args.length !== 6 || args[0] !== "--candidate-worker") || (stage !== "prepare" && stage !== "verify" && stage !== "recover" && !(checkpoint && stage === "refresh")) ||
       !directory || !baseSha || !/^[a-f0-9]{40}$/.test(baseSha) || !version || !stableVersion.test(version) || !runId || !/^[1-9]\d{0,19}$/.test(runId) ||
       !/^profile-[A-Za-z0-9_-]+$/.test(basename(home)) || relative(canonicalPath(tmpdir()), home) || !process.env.OMP_LOCAL_ACCEPTED_SHA) throw new Refusal("candidate-origin-invalid");
   // tmpdir() in this process is deliberately inside the tick. The controller checked its own
@@ -259,14 +313,28 @@ async function runWorker(args: readonly string[]): Promise<string> {
       schemaVersion: 1, repository: workerPolicy.repository, runId, runAttempt: "1", baseSha, upstreamVersion: version,
       releaseVersion, semanticReview: "disabled", files: [],
     }, workerPolicy);
+    if (checkpoint) await publishStage(root, "prepare", signer);
     return releaseVersion;
   }
+  if (checkpoint && sha256Bytes(await readFile(join(root, "candidate.json"))) !== args[1]) throw new Refusal("candidate-bundle-invalid");
   const saved = await readBundle(root, baseSha, version, workerPolicy);
-  if (saved.runId !== runId || (stage === "verify" && saved.headSha)) throw new Refusal("candidate-origin-invalid");
+  if (saved.runId !== runId || (stage !== "recover" && saved.headSha)) throw new Refusal("candidate-origin-invalid");
+  if (stage === "refresh") {
+    assertClone(checkout, baseSha, workerPolicy, true);
+    await refreshInputs(checkout, root, saved);
+    return baseSha;
+  }
   if (stage === "recover" && !saved.headSha) throw new Refusal("candidate-head-missing");
   assertClone(checkout, baseSha, workerPolicy, stage === "verify");
   const verified = stage === "verify" ? await verifyCandidate(checkout, root, workerPolicy, undefined, "local") : saved;
-  const published = await validatePublishedCandidate(checkout, root, workerPolicy);
+  // Losing IPC or the subsequent independent measurement must never replay the build.
+  // A receipt is not permission to push: recovery still runs validatePublishedCandidate.
+  let sealed = root;
+  if (checkpoint && stage === "verify") {
+    await publishStage(root, "verify", signer);
+    sealed = join(dirname(dirname(root)), "verify", "candidate");
+  }
+  const published = await validatePublishedCandidate(checkout, sealed, workerPolicy);
   // verifyCandidate rewrites files[] on disk, but its return value still has the input file list.
   // Only a sealed recovery manifest can be compared in full with independently validated bytes.
   if (!published.headSha || verified.headSha !== published.headSha || published.baseSha !== baseSha || published.upstreamVersion !== version ||
@@ -275,11 +343,16 @@ async function runWorker(args: readonly string[]): Promise<string> {
   return published.headSha;
 }
 
+function sameMeasurementDay(start: Date, end: Date): boolean {
+  return start <= end && start.toDateString() === end.toDateString() &&
+    start.toISOString().slice(0, 10) === end.toISOString().slice(0, 10);
+}
+
 export async function prepareLocalCandidate(
   checkout: string, root: string, baseSha: string, upstreamVersion: string, policy: ControllerPolicy,
-  onStage: (stage: Stage) => Promise<void>, model: Model, progress: Progress,
+  onStage: (stage: CandidateStage) => Promise<void>, model: Model, progress: Progress,
 ): Promise<string> {
-  const enter = async (stage: Stage) => {
+  const enter = async (stage: CandidateStage) => {
     try { await onStage(stage); }
     catch (error) {
       if (error instanceof Error && error.message === "maintenance-paused") throw new Refusal("maintenance-paused");
@@ -289,26 +362,69 @@ export async function prepareLocalCandidate(
   try {
     ({ checkout, root } = localPaths(checkout, root, false));
     if (!stableVersion.test(upstreamVersion)) throw new Refusal("candidate-version-invalid");
-    await enter("prepare");
-    const runId = String(Date.now());
-    const release = await isolatedStage("prepare", checkout, root, baseSha, upstreamVersion, runId, policy);
-    await enter("translate");
-    const prepared = await readBundle(root, baseSha, upstreamVersion, policy);
-    if (prepared.headSha || prepared.runId !== runId || prepared.releaseVersion !== release) throw new Refusal("candidate-origin-invalid");
-    await translate(root, prepared, model, progress);
-    await enter("verify");
-    return await isolatedStage("verify", checkout, root, baseSha, upstreamVersion, runId, policy);
+    const cursor = progress.checkpoint;
+    if (cursor && (!cursor.anchor || !/^[a-f0-9]{40}$/.test(cursor.anchor))) throw new Refusal("candidate-origin-invalid");
+    const container = dirname(root);
+    const runId = cursor?.runId ?? String(Date.now());
+    let release = cursor?.version;
+    const stages = ["prepare", "translate", "verify"] as const;
+    for (const stage of stages.slice(stages.indexOf(cursor?.stage ?? "prepare"))) {
+      await enter(stage);
+      const directory = cursor ? await mkdtemp(join(container, "work-")) : undefined;
+      const output = directory ? join(directory, "candidate") : root;
+      try {
+        if (stage === "prepare") {
+          const version = await isolatedStage(stage, checkout, output, baseSha, upstreamVersion, runId, policy, cursor ? "new" : undefined, cursor?.anchor);
+          if (cursor && version !== cursor.version) throw new Refusal("candidate-origin-invalid");
+          release = version;
+          continue;
+        }
+        let inputHash: string | undefined;
+        if (cursor) {
+          const input = await readStage(container, stage === "translate" ? "prepare" : "translate", {
+            baseSha, upstreamVersion, runId, repository: policy.repository, version: cursor.version, anchor: cursor.anchor,
+          });
+          if (!input || (cursor.stage === stage && input.hash !== cursor.bundleHash)) throw new Refusal("candidate-bundle-invalid");
+          // Never mutate the checkpoint: interrupted output, including a half-written
+          // candidate.json or proof, is private to this invocation.
+          await cp(input.root, output, { recursive: true, force: false, errorOnExist: true });
+          inputHash = input.hash;
+          if (sha256Bytes(await readFile(join(output, "candidate.json"))) !== inputHash) throw new Refusal("candidate-bundle-invalid");
+        }
+        if (stage === "verify") return await isolatedStage(stage, checkout, output, baseSha, upstreamVersion, runId, policy, inputHash, cursor?.anchor);
+        const prepared = await readBundle(output, baseSha, upstreamVersion, policy);
+        if (prepared.headSha || prepared.runId !== runId || prepared.releaseVersion !== release) throw new Refusal("candidate-origin-invalid");
+        let measured = new Date(Number(runId));
+        await translate(output, prepared, model, progress, async () => {
+          if (await progress.paused()) throw new Refusal("maintenance-paused");
+          const now = new Date(Date.now());
+          if (!sameMeasurementDay(measured, now)) {
+            report("translate", "refreshing-snapshots");
+            inputHash ??= sha256Bytes(await readFile(join(output, "candidate.json")));
+            const confirmed = await isolatedStage("refresh", checkout, output, baseSha, upstreamVersion, runId, policy, inputHash, cursor?.anchor);
+            if (await progress.paused()) throw new Refusal("maintenance-paused");
+            if (confirmed !== baseSha || !sameMeasurementDay(now, new Date(Date.now()))) throw new Refusal("candidate-source-drift");
+            measured = now;
+          }
+          report("translate", "waiting-model");
+        });
+        if (cursor) await publishStage(output, stage, cursor.anchor);
+      } finally {
+        if (directory && lstatSync(directory, { throwIfNoEntry: false })) await removeOwnedTemp(directory);
+      }
+    }
+    throw new Refusal("candidate-origin-invalid");
   } catch (error) { throw failure(error, "candidate-worker-failed"); }
 }
 
-export async function recoverLocalCandidate(checkout: string, root: string, baseSha: string, upstreamVersion: string, policy: ControllerPolicy): Promise<string> {
+export async function recoverLocalCandidate(checkout: string, root: string, baseSha: string, upstreamVersion: string, policy: ControllerPolicy, bundleHash?: string): Promise<string> {
   try {
     ({ checkout, root } = localPaths(checkout, root, true));
     // Reject stale or incomplete state before even probing Git. Validation below imports the exact
     // head into this fresh clone, then independently compares the commit, patch, data and proof.
     const saved = await readBundle(root, baseSha, upstreamVersion, policy);
     if (!saved.headSha) throw new Refusal("candidate-head-missing");
-    const head = await isolatedStage("recover", checkout, root, baseSha, upstreamVersion, saved.runId, policy);
+    const head = await isolatedStage("recover", checkout, root, baseSha, upstreamVersion, saved.runId, policy, bundleHash);
     if (head !== saved.headSha) throw new Refusal("candidate-origin-invalid");
     return head;
   } catch (error) { throw failure(error, "candidate-worker-failed"); }
@@ -323,7 +439,8 @@ if (import.meta.main) {
   let reply: { value: string } | { reason: string };
   try { reply = { value: await runWorker(args) }; }
   catch (error) {
-    const fallback = args[1] === "prepare" ? "prepare-failed:preflight:Error" : args[1] === "verify" ? "verify-failed" : "candidate-validation-failed";
+    const stage = args.at(-5);
+    const fallback = stage === "prepare" ? "prepare-failed:preflight:Error" : stage === "verify" ? "verify-failed" : "candidate-validation-failed";
     const reason = failure(error, fallback).message;
     reply = { reason: isWorkerReason(reason) ? reason : fallback };
   }

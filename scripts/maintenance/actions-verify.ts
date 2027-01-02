@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, freemem, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ControllerPolicy } from "./contracts";
 import { candidatePaths, git, validateBundle, type Candidate } from "./actions-bundle";
@@ -9,26 +9,36 @@ import { collectSemanticEvidence, semanticPreflight, validateSemantic, type Sema
 import { trustedReleaseDocuments } from "./release-documents";
 import { changedEntries, planPaths, intendedTree, commitApproved } from "./tree";
 import { CATALOG_PATH } from "./catalog";
-import { selectFixedHostAsset, verifyFixedHostBytes } from "../ci/prepare-host";
+import { selectFixedHostAsset } from "../ci/prepare-host";
+import { installFrozen } from "./dependency-cache";
+import { nativeBytes } from "./native-cache";
+import { progress } from "./local-progress";
+import { verificationReceipts, type VerificationInputs } from "./verification-receipts";
 import { expectedLock } from "./measurement-environment";
 import { secretFreeEnvironment } from "./policy";
 import { diagnostic } from "./diagnostics";
 import { asRecord } from "./json";
 
-// Keep `bun run check` intact: the manifest, not this observer, owns the order and exit status.
-const checkSteps = ["typecheck", "test", "coverage:check", "drift:check", "readme:check", "smoke", "smoke:panel", "release:check"];
+// Only the audited, exact local chain can be split. Hooks, a changed manifest
+// or a hosted invocation always run the original command, never a partial list.
+const localCommands: Record<string, string> = {
+  typecheck: "tsc --noEmit", test: "bun test --parallel=1",
+  "coverage:check": "bun scripts/check-coverage.ts", "drift:check": "bun scripts/diff-upstream.ts",
+  "readme:check": "bun scripts/readme-coverage.ts --check", smoke: "bun scripts/smoke-extension.ts",
+  "smoke:panel": "bun scripts/smoke-panel.ts", "release:check": "bun scripts/check-release.ts",
+};
+const checkSteps = Object.keys(localCommands);
+const watcherTest = "test/maintenance-watch.e2e.test.ts";
 const checkFailure = /^verify-(check|typecheck|test|coverage-check|drift-check|readme-check|smoke|smoke-panel|release-check)(?:-timeout(?:-tree-unconfirmed)?)?-exit--?\d{1,10}((?:-file-[a-f0-9]{12})?-case-[a-f0-9]{16}(?:-timeout)?)?$/;
 export function isLocalCheckFailure(reason: string): boolean {
   const match = checkFailure.exec(reason);
   return !!match && (!match[2] || match[1] === "test");
 }
 
-async function localCheckTrace(worktree: string) {
-  const manifest = asRecord(await Bun.file(join(worktree, "package.json")).json());
-  const scripts = asRecord(manifest?.scripts);
-  const sequence = typeof scripts?.check === "string" ? scripts.check.split(" && ").map(command =>
-    checkSteps.find(name => command === `bun run ${name}`)) : [];
-  let next = 0, stage = "check", file = "", failed = "", testTimeout = false, expectTimeout = false;
+function localCheckTrace(scripts: Record<string, unknown>, command: string) {
+  const sequence = command === "check" && typeof scripts.check === "string" ? scripts.check.split(" && ").map(item =>
+    checkSteps.find(name => item === `bun run ${name}`)) : [];
+  let next = 0, stage = command, file = "", failed = "", testTimeout = false, expectTimeout = false;
   const digest = (value: string, length: number) => createHash("sha256").update(value).digest("hex").slice(0, length);
   return {
     line(raw: string) {
@@ -41,6 +51,7 @@ async function localCheckTrace(worktree: string) {
       const step = sequence[next];
       if (step && line.startsWith("$ ") && line.slice(2) === scripts?.[step]) {
         stage = step;
+        progress(`check-${stage.replaceAll(":", "-")}`);
         next++;
       }
       // Nested scripts may print their own exit messages; they cannot change the active step.
@@ -115,9 +126,49 @@ async function checkDiagnostic(stream: ReadableStream<Uint8Array>, signal: Abort
 
 export async function runVerificationCheck(
   worktree: string, timeout: number, environment: Record<string, string | undefined>, mode: "local" | "hosted" = "hosted",
+  inputs?: VerificationInputs,
 ): Promise<void> {
-  const trace = mode === "local" ? await localCheckTrace(worktree) : undefined;
-  const child = Bun.spawn(["bun", "run", "check"], {
+  const deadline = performance.now() + timeout;
+  const manifest = mode === "local" ? asRecord(await Bun.file(join(worktree, "package.json")).json()) : undefined;
+  const scripts = mode === "local" ? asRecord(manifest?.scripts) ?? {} : undefined;
+  if (!scripts || !inputs || scripts.check !== checkSteps.map(step => `bun run ${step}`).join(" && ") ||
+      checkSteps.some(step => scripts[step] !== localCommands[step]) ||
+      ["check", ...checkSteps].some(step => `pre${step}` in scripts || `post${step}` in scripts)) {
+    return runCheckCommand(worktree, "check", deadline, environment, scripts);
+  }
+  const receipts = verificationReceipts(inputs, JSON.stringify(scripts), environment.OMP_UPDATER_HOST_VERSION);
+  for (let i = 0; i < checkSteps.length;) {
+    const step = checkSteps[i]!;
+    if (receipts?.hit(step)) {
+      progress(`check-${step}`, "verified-cache-hit");
+      i++;
+      continue;
+    }
+    const canSplit = (step === "coverage:check" || step === "test") && availableParallelism() >= 4 && freemem() >= 3 * 1024 ** 3;
+    const matrix = canSplit && step === "coverage:check";
+    // Only the isolated Windows scheduler fixture never installs dependencies. All
+    // package-manager tests stay in the same serial runner, including newly added files.
+    const splitTests = canSplit && step === "test" && process.platform === "win32" && await Bun.file(join(worktree, watcherTest)).exists();
+    const run = (name: string, ...args: string[]) => runCheckCommand(worktree, name, deadline, environment, scripts, args);
+    progress(matrix ? "check-coverage-and-drift" : `check-${step.replaceAll(":", "-")}`,
+      splitTests ? "two-test-groups" : !canSplit && (step === "coverage:check" || step === "test") ? "single-worker" : "running");
+    if (splitTests || matrix) {
+      const results = await Promise.allSettled(splitTests
+        ? [run(step, `--path-ignore-patterns=${watcherTest}`), run(step, `./${watcherTest}`)]
+        : [run(step), run("drift:check")]);
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+    } else await run(step);
+    receipts?.passed(step);
+    i += matrix ? 2 : 1;
+  }
+}
+
+async function runCheckCommand(worktree: string, command: string, end: number,
+  environment: Record<string, string | undefined>, scripts?: Record<string, unknown>, args: readonly string[] = []): Promise<void> {
+  const trace = scripts && localCheckTrace(scripts, command);
+  const timeout = Math.ceil(end - performance.now());
+  if (timeout <= 0) throw new Error(trace ? trace.reason(-1, true, false) : "verify-build-smoke-failed");
+  const child = Bun.spawn(["bun", "run", command, ...args], {
     cwd: worktree, env: { ...secretFreeEnvironment(), ...environment }, stdout: trace ? "ignore" : "pipe", stderr: "pipe",
   });
   const deadline = new AbortController();
@@ -168,7 +219,11 @@ export async function verifyCandidate(
   const worktree = await createCandidateWorktree(checkout, candidate.baseSha);
   let nativeRoot: string | undefined;
   let stage = "apply";
-  const step = (next: string) => { stage = next; diagnostic("candidate-verify", { stage, result: "start" }); };
+  const step = (next: string) => {
+    stage = next;
+    progress(`verify-${stage}`, "running");
+    diagnostic("candidate-verify", { stage, result: "start" });
+  };
   try {
     step("apply");
     await applyCandidateData(root, worktree, candidate);
@@ -191,12 +246,18 @@ export async function verifyCandidate(
       await Bun.write(join(worktree, "bun.lock"), lock.lock);
     } finally { await rm(lockRoot, { recursive: true, force: true }); }
     step("semantic");
-    const semantic = await collectSemanticEvidence(worktree, candidate.baseSha, candidate.upstreamVersion, versions, inputPaths, undefined, { deadlineMs: policy.deadlinesMs.verification });
+    const semantic = await collectSemanticEvidence(worktree, candidate.baseSha, candidate.upstreamVersion, versions, inputPaths, undefined, {
+      deadlineMs: policy.deadlinesMs.verification, previousPreflight: preflight,
+    });
     if ("failure" in semantic) throw new Error(semantic.failure);
     const verdict = validateSemantic(semantic, policy, undefined, true);
     if (!verdict.ok) throw new Error(verdict.reason);
     step("install");
-    await runTrusted(worktree, ["bun", "install", "--frozen-lockfile", "--ignore-scripts"], policy.deadlinesMs.verification);
+    const dependencies = await installFrozen(worktree, async () => {
+      const args = ["bun", "install", "--frozen-lockfile", "--ignore-scripts"];
+      if (process.env.OMP_LOCAL_CACHE_DIR) args.push("--backend=copyfile");
+      await runTrusted(worktree, args, policy.deadlinesMs.verification);
+    });
     step("documents");
     // Пользовательские документы строятся из уже измеренного: README — от измеренного покрытия, CHANGELOG и
     // отчёт — от каталогов базы/кандидата и снимков старой и новой версии. Ошибка генерации блокирует
@@ -214,28 +275,34 @@ export async function verifyCandidate(
     step("native-release");
     const releaseResponse = await fetch(`https://api.github.com/repos/can1357/oh-my-pi/releases/tags/v${candidate.upstreamVersion}`, { headers: { Accept: "application/vnd.github+json", ...(readToken ? { Authorization: `Bearer ${readToken}` } : {}) }, signal: AbortSignal.timeout(policy.deadlinesMs.command), redirect: "error" });
     diagnostic("native-release-http", { status: releaseResponse.status });
-    if (!releaseResponse.ok) throw new Error("native-release-unavailable");
+    if (!releaseResponse.ok) {
+      if (releaseResponse.status === 429 || releaseResponse.status >= 500) throw new Error(`github-http-${releaseResponse.status}`);
+      throw new Error("native-release-unavailable");
+    }
     const asset = selectFixedHostAsset(await releaseResponse.json(), candidate.upstreamVersion, process.platform, process.arch);
     step("native-download");
-    const response = await fetch(asset.browser_download_url, { signal: AbortSignal.timeout(policy.deadlinesMs.verification) });
-    diagnostic("native-download-http", { status: response.status });
-    if (!response.ok) throw new Error(`github-http-${response.status}`);
-    const bytes = new Uint8Array(await response.arrayBuffer()); verifyFixedHostBytes(bytes, asset);
+    const bytes = await nativeBytes(asset, async () => {
+      const response = await fetch(asset.browser_download_url, { signal: AbortSignal.timeout(policy.deadlinesMs.verification) });
+      diagnostic("native-download-http", { status: response.status });
+      if (!response.ok) throw new Error(`github-http-${response.status}`);
+      return new Uint8Array(await response.arrayBuffer());
+    });
     nativeRoot = await mkdtemp(join(tmpdir(), "omp-actions-native-"));
     const executable = join(nativeRoot, process.platform === "win32" ? "omp.exe" : "omp");
     await writeFile(executable, bytes, { flag: "wx", mode: 0o700 });
     step("build-smoke");
     // The local check runs the entire manifest chain, not a single verification command.
     const checkTimeout = mode === "local" ? policy.deadlinesMs.checks : policy.deadlinesMs.verification;
+    // commitApproved recomputes this exact tree after the checks, before committing.
+    const tree = intendedTree(worktree, candidate.baseSha, finalPaths);
     await runVerificationCheck(worktree, checkTimeout, {
       OMP_UPDATER_EXECUTABLE: executable, OMP_UPDATER_HOST_VERSION: candidate.upstreamVersion,
-    }, mode);
+    }, mode, { tree, dependencies, native: asset.digest.slice("sha256:".length) });
     step("commit-proof");
-    const tree = intendedTree(worktree, candidate.baseSha, finalPaths);
     const headSha = commitApproved(worktree, finalPaths, `chore: support OMP ${candidate.upstreamVersion}`, candidate.baseSha, tree);
     git(worktree, ["update-ref", "refs/heads/maintenance-candidate", headSha]);
     git(worktree, ["bundle", "create", join(root, "candidate.bundle"), "refs/heads/maintenance-candidate", `^${candidate.baseSha}`]);
-    const patch = Bun.spawnSync(["git", "diff", "--binary", "--full-index", "--no-renames", candidate.baseSha, headSha], { cwd: worktree, stdout: "pipe", stderr: "pipe" });
+    const patch = Bun.spawnSync(["git", "diff", "--binary", "--full-index", "--no-renames", candidate.baseSha, headSha], { cwd: worktree, env: secretFreeEnvironment(), stdout: "pipe", stderr: "pipe" });
     if (patch.exitCode) throw new Error("candidate-patch-failed");
     await Bun.write(join(root, "candidate.patch"), patch.stdout);
     await Bun.write(join(root, "proof.json"), JSON.stringify({ baseSha: candidate.baseSha, upstreamVersion: candidate.upstreamVersion, releaseVersion: candidate.releaseVersion, semanticReview: "disabled", nativeSmoke: "passed", catalogSha256: createHash("sha256").update(await Bun.file(join(worktree, CATALOG_PATH)).bytes()).digest("hex"), manifestSha256: createHash("sha256").update(await Bun.file(join(worktree, "src/translations/variant-review.json")).bytes()).digest("hex"), semantic: evidence }, null, 2) + "\n");
@@ -244,6 +311,10 @@ export async function verifyCandidate(
     return result;
   } catch (error) {
     diagnostic("candidate-verify", { stage, result: "failure" });
+    if ((stage === "native-release" || stage === "native-download") && error instanceof Error &&
+        (error.name === "TimeoutError" || /^(?:ENOTFOUND|EAI_AGAIN|ENETUNREACH|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ConnectionClosed|ConnectionRefused)$/.test((error as NodeJS.ErrnoException).code ?? ""))) {
+      throw new Error("github-network-unavailable", { cause: error });
+    }
     throw error;
   } finally {
     if (nativeRoot) await rm(nativeRoot, { recursive: true, force: true });

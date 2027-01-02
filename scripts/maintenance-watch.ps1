@@ -309,6 +309,30 @@ function Select-PublicFields($InputData, [switch]$State) {
     return $fields
 }
 
+# The cache is disposable; a missing key on a read-only probe never creates state.
+# Only this user's installation can authenticate a receipt from an earlier process.
+function Get-CacheSecret([string]$Root, [bool]$ReadOnly) {
+    $path = [IO.Path]::Combine($Root, 'cache.dpapi')
+    if (-not [IO.File]::Exists($path) -and $ReadOnly) { return }
+    Add-Type -AssemblyName System.Security
+    $entropy = [Text.Encoding]::UTF8.GetBytes('omp-settings-ru:cache-v1:' + $Root.ToUpperInvariant())
+    if (-not [IO.File]::Exists($path)) {
+        $bytes = [byte[]]::new(32)
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+        $wrapped = [Security.Cryptography.ProtectedData]::Protect($bytes, $entropy, 'CurrentUser')
+        $temp = $path + '.' + [Guid]::NewGuid().ToString('N')
+        $stream = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+        try { $stream.Write($wrapped, 0, $wrapped.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+        [IO.File]::Move($temp, $path)
+    }
+    Assert-PlainPath $path
+    if ([IO.FileInfo]::new($path).Length -gt 4096) { throw 'local-cache-key-invalid' }
+    $bytes = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($path), $entropy, 'CurrentUser')
+    if ($bytes.Length -ne 32) { throw 'local-cache-key-invalid' }
+    return [BitConverter]::ToString($bytes).Replace('-', '').ToLowerInvariant()
+}
+
 function Invoke-Controller([string]$Root, $Binding, $ReadLocks) {
     $process = [Diagnostics.Process]::new()
     try {
@@ -328,7 +352,10 @@ function Invoke-Controller([string]$Root, $Binding, $ReadLocks) {
             $tools = Get-ToolEnvironment $Binding.Config $ReadLocks
             $start.WorkingDirectory = $Binding.Snapshot
             $environment['OMP_LOCAL_ACCEPTED_SHA'] = $Binding.Config.acceptedSha
+            $environment['OMP_LOCAL_INSTALLATION_ID'] = $Binding.Config.installationId
             $environment['OMP_LOCAL_GITLEAKS'] = $tools.Paths.gitleaks
+            try { $key = Get-CacheSecret $Root ([bool]$DryRun) } catch { throw 'local-cache-key-invalid' }
+            if ($key) { $environment['OMP_LOCAL_CACHE_SECRET'] = $key }
         } else {
             $tools = Get-ToolEnvironment $null
             $start.WorkingDirectory = [IO.Path]::GetDirectoryName($PSScriptRoot)
@@ -360,6 +387,53 @@ function Invoke-Controller([string]$Root, $Binding, $ReadLocks) {
         $result.exitCode = if ($process.ExitCode -ne 0) { $process.ExitCode } else { [int]($value.decision -in 'error','blocked') }
         return $result
     } finally { $process.Dispose() }
+}
+
+# Read the last attempt only. The log is advisory, never an input to admission.
+function Get-ReleaseProgress([string]$Root) {
+    $parent = [IO.Path]::Combine($Root, 'progress')
+    if (-not [IO.Directory]::Exists($parent)) { return }
+    Assert-PlainPath $parent
+    $last = $null
+    foreach ($dir in [IO.Directory]::EnumerateDirectories($parent)) {
+        $name = [IO.Path]::GetFileName($dir)
+        if ($name -cmatch '^\d{13}-\d{1,10}-\d{1,9}\.\d{1,9}\.\d{1,9}$' -and (!$last -or $name -cgt $last)) { $last = $name }
+    }
+    if (!$last) { return }
+    $start, $controller, $version = $last.Split('-')
+    $path = [IO.Path]::Combine($parent, $last, 'timings.jsonl')
+    Assert-PlainPath $path
+    if ([IO.FileInfo]::new($path).Length -gt 132096) { throw 'progress-invalid' }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $elapsed = [ordered]@{}
+    $stage = $null
+    $at = [long]$start
+    foreach ($line in [IO.File]::ReadLines($path)) {
+        $event = ConvertFrom-Json -InputObject $line
+        if ($event.stage -isnot [string] -or $event.stage -cnotmatch '\A[a-z][a-z0-9.-]{0,62}\z' -or
+            $event.stage -match '^(?:sk-|bearer|github-|gh[pousr]-)' -or $event.at -isnot [long] -or $event.at -lt $at -or $event.at -gt $now) { throw 'progress-invalid' }
+        if ($stage) { $elapsed[$stage] = [long]$elapsed[$stage] + ($event.at - $at) }
+        $stage = $event.stage
+        $at = $event.at
+        $reason = $event.PSObject.Properties['reason']
+    }
+    if (!$stage) { return }
+    $done = $stage -in 'released','identical','error','paused','blocked','failed'
+    $running = $false
+    if (-not $done) {
+        try {
+            $process = [Diagnostics.Process]::GetProcessById([int]$controller)
+            try { $running = $process.ProcessName -eq 'bun' -and ([DateTimeOffset]$process.StartTime).ToUnixTimeMilliseconds() -le [long]$start }
+            finally { $process.Dispose() }
+        } catch [ArgumentException] { $running = $false }
+    }
+    $end = if ($running) { $now } else { $at }
+    $status = [ordered]@{ version = $version; stage = $stage; running = $running; interrupted = !$done -and !$running;
+        startedAt = [long]$start; stageStartedAt = $at; elapsedMs = $end - [long]$start; stageMs = $end - $at; completedMs = $elapsed }
+    if ($reason -and $reason.Value -is [string] -and $reason.Value -cmatch '\A[a-z][a-z0-9.-]{0,62}\z' -and
+        $reason.Value -notmatch '^(?:sk-|bearer|github-|gh[pousr]-)') { $status.delay = $reason.Value }
+    if ($status.interrupted) { $status.delay = 'controller-interrupted' }
+    return $status
 }
 
 function Get-WatchStatus([string]$Root) {
@@ -394,6 +468,11 @@ function Get-WatchStatus([string]$Root) {
             $statusData.state = Select-PublicFields $state -State
         } catch { $statusData.stateInvalid = $true }
     }
+    try { $statusData.progress = Get-ReleaseProgress $Root }
+    catch { $statusData.progressInvalid = $true }
+    if ($statusData.state -and $statusData.state.Contains('retryAt')) {
+        $statusData.retryInMs = [Math]::Max([long]0, [long]$statusData.state.retryAt - [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+    }
     return $statusData
 }
 
@@ -415,7 +494,7 @@ function Get-WatchError($Record) {
     $code = $Record.Exception.Message
     if ($code -cin @('watch-config-invalid','snapshot-invalid','watch-not-installed','scheduled-tasks-unavailable','scheduler-conflict','orca-pin-invalid','orca-generation-mismatch',
         'scheduled-task-ownership-conflict','maintenance-token-forbidden','maintenance-pause-invalid','localappdata-unavailable','path-invalid','tool-invalid',
-        'tool-shadowed','controller-start-failed','controller-timeout','controller-output-invalid','mode-conflict')) { return $code }
+        'tool-shadowed','controller-start-failed','controller-timeout','controller-output-invalid','local-cache-key-invalid','mode-conflict')) { return $code }
     return 'watch-failed'
 }
 

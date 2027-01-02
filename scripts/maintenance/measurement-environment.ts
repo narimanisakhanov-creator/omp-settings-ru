@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { lstatSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve, sep } from "node:path";
-import { SNAPSHOT_DIR, supportWindow } from "./paths";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { assertPlainDirectory, measurementSeed } from "./dependency-cache";
+import { readCommittedTree } from "./history";
+import { serializedInstall } from "./install-lock";
 import { parseStrictJSON } from "./json";
+import { progress } from "./local-progress";
+import { SNAPSHOT_DIR, SNAPSHOT_PLATFORMS, SUPPORTED_HOSTS, snapshotPath, supportWindow } from "./paths";
+import { secretFreeEnvironment } from "./policy";
 
 /**
  * Доверенная среда измерения.
@@ -253,25 +258,24 @@ function spawnBun(cwd: string, args: readonly string[], deadline: number, cacheD
   // Bun 1.4.4 on Windows can prefer the inherited cache to --cache-dir. A hard-linked
   // candidate file must never become an input to the independent measurement install.
   if (cacheDir) command.push("--cache-dir", cacheDir);
+  const env = secretFreeEnvironment();
+  if (cacheDir) env.BUN_INSTALL_CACHE_DIR = cacheDir;
   const child = Bun.spawnSync(command, {
-    cwd, stdout: "pipe", stderr: "pipe", timeout: remaining,
-    env: cacheDir ? { ...process.env, BUN_INSTALL_CACHE_DIR: cacheDir } : undefined,
+    cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", timeout: remaining, killSignal: "SIGKILL",
   });
-  return { code: child.exitCode ?? -1, stdout: child.stdout.toString(), stderr: child.stderr.toString() };
+  if (child.exitedDueToTimeout || Date.now() >= deadline) return { code: -1, stdout: "", stderr: "deadline" };
+  return { code: child.success && !child.exitedDueToMaxBuffer ? 0 : -1, stdout: child.stdout.toString(), stderr: child.stderr.toString() };
 }
 
-function gitShow(checkout: string, baseSha: string, path: string): Uint8Array | undefined {
-  const child = Bun.spawnSync(["git", "show", `${baseSha}:${path}`], { cwd: checkout, stdout: "pipe", stderr: "pipe" });
-  return child.exitCode === 0 ? child.stdout : undefined;
-}
-
-function committedPaths(checkout: string, baseSha: string): readonly string[] {
-  const child = Bun.spawnSync(
-    ["git", "ls-tree", "-r", "-z", "--name-only", baseSha, "--", ...TRUSTED_PATHS],
-    { cwd: checkout, stdout: "pipe", stderr: "pipe" },
-  );
-  if (child.exitCode !== 0) throw new Error("accepted-tree-unavailable");
-  return new TextDecoder().decode(child.stdout).split("\0").filter(Boolean);
+// Only the local controller can authorize a retry. Neither its overall deadline nor
+// ambiguous diagnostics (notably a TLS error followed by a reset) qualify as a network miss.
+function registryFailure(stderr: string, fallback: string): EnvironmentFailure {
+  if (process.env.OMP_LOCAL_ACCEPTED_SHA &&
+      /\b(?:ENOTFOUND|EAI_AGAIN|ENETUNREACH|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ConnectionClosed|ConnectionRefused|ConnectionReset|ConnectionTimedOut|DNSLookupFailed|SocketTimeout)\b/i.test(stderr) &&
+      !/integrity|checksum|shasum|lockfile|bun\.lock|certificate|tls|ssl|\b(?:401|403)\b|auth|forbidden/i.test(stderr)) {
+    return { failure: "registry-network-unavailable" };
+  }
+  return { failure: fallback };
 }
 
 /**
@@ -294,18 +298,30 @@ export async function expectedLock(input: {
   if (typeof packageManager !== "string" || packageManager !== `bun@${Bun.version}`) return { failure: "lock-bun-version-mismatch" };
   const manifest = manifestWithDelta(input.acceptedManifest, input.delta);
   if (!manifest) return { failure: "manifest-invalid" };
+  // Never reuse or remove somebody else's scratch directory or Bun cache.
+  await mkdir(input.scratch, { mode: 0o700 });
   try {
-    await rm(input.scratch, { recursive: true, force: true });
-    await mkdir(input.scratch, { recursive: true });
+    await mkdir(input.cacheDir, { mode: 0o700 });
     await writeFile(join(input.scratch, "package.json"), manifest, "utf8");
     // Затравка — базовый lock-файл: базовый граф посторонних зависимостей сохраняется.
     await writeFile(join(input.scratch, "bun.lock"), input.acceptedLock, "utf8");
     const args = ["install", "--lockfile-only", "--ignore-scripts"];
     if (input.registry) args.push(`--registry=${input.registry}`);
-    const generated = spawnBun(input.scratch, args, input.deadline, input.cacheDir);
-    if (generated.code !== 0) return { failure: "lock-generation-failed" };
+    progress("measurement-lock", "waiting");
+    const generation = await serializedInstall(() => {
+      progress("measurement-lock", "generate");
+      return spawnBun(input.scratch, args, input.deadline, input.cacheDir);
+    }, input.deadline);
+    if (!generation) { progress("measurement-lock", "busy"); return { failure: "tools-install-busy" }; }
+    const generated = generation.value;
+    if (generated.code !== 0) {
+      const result = registryFailure(generated.stderr, "lock-generation-failed");
+      progress("measurement-lock", generated.stderr === "deadline" ? "timeout" : result.failure);
+      return result;
+    }
     const lock = await readFile(join(input.scratch, "bun.lock"), "utf8").catch(() => undefined);
     if (lock === undefined) return { failure: "lock-generation-failed" };
+    progress("measurement-lock", "generated");
     return { ok: true, lock, digest: digest(lock), bunVersion: Bun.version };
   } finally {
     await rm(input.scratch, { recursive: true, force: true });
@@ -344,29 +360,36 @@ export function lockVerdict(
   return { ok: true };
 }
 
-/** Отпечаток установленного каталога: имена и байты всех файлов, отсортированные по пути. */
-async function closureDigest(directory: string): Promise<string | undefined> {
+/** Frame every name and content digest separately. No NUL-delimited binary concatenation,
+ * following links or reuse across an execution boundary. */
+function closureDigest(directory: string): string {
   const hasher = createHash("sha256");
-  const walk = async (current: string, prefix: string): Promise<boolean> => {
-    const entries = await readdir(current, { withFileTypes: true }).catch(() => undefined);
-    if (!entries) return false;
-    for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
-      const path = join(current, entry.name);
-      const label = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isDirectory()) {
-        if (!await walk(path, label)) return false;
-        continue;
+  const files = new Set<string>();
+  const shims: string[] = [];
+  function walk(current: string, prefix: string): void {
+    for (const name of readdirSync(current).sort()) {
+      const path = join(current, name), label = prefix + name;
+      const stat = lstatSync(path);
+      if (stat.isSymbolicLink()) {
+        const target = readlinkSync(path);
+        if (process.platform === "win32" || basename(current) !== ".bin" || !/^\.\.\/(?:\.\.\/)*[^/]/.test(target) ||
+            target.replace(/^(?:\.\.\/)+/, "").split("/").some(part => !part || part === "..")) throw new Error("host-link-invalid");
+        shims.push(posix.join(posix.dirname(label), target));
+        hasher.update(JSON.stringify([label, "link", target]));
+      } else if (stat.isDirectory()) {
+        assertPlainDirectory(path, stat);
+        hasher.update(JSON.stringify([label, "dir", stat.mode]));
+        walk(path, `${label}/`);
+      } else {
+        if (!stat.isFile()) throw new Error("host-file-invalid");
+        files.add(label);
+        hasher.update(JSON.stringify([label, stat.mode, digest(readFileSync(path))]));
       }
-      const bytes = await readFile(path).catch(() => undefined);
-      if (!bytes) return false;
-      hasher.update(label);
-      hasher.update("\0");
-      hasher.update(bytes);
-      hasher.update("\0");
     }
-    return true;
-  };
-  return await walk(directory, "") ? hasher.digest("hex") : undefined;
+  }
+  walk(directory, "");
+  if (shims.some(target => !files.has(target))) throw new Error("host-link-invalid");
+  return hasher.digest("hex");
 }
 
 function lockEntry(lock: Record<string, unknown>, alias: string): { integrity: string; dependencies: readonly string[] } | undefined {
@@ -379,28 +402,47 @@ function lockEntry(lock: Record<string, unknown>, alias: string): { integrity: s
     : undefined;
 }
 
+/** Within one read-only pass several aliases can have the same direct dependency. */
+function installedHost(root: string, alias: string, lock: Record<string, unknown>, dependencies: Map<string, string>): HostIdentity | EnvironmentFailure {
+  const entry = lockEntry(lock, alias);
+  if (!entry || !HOST_ALIAS.test(alias)) return { failure: `host-lock-entry-missing:${alias}` };
+  const modules = join(root, "node_modules");
+  const directory = join(modules, alias);
+  const missing = { failure: `host-environment-missing:${alias}` };
+  try {
+    assertPlainDirectory(modules);
+    assertPlainDirectory(directory);
+    const file = join(directory, "package.json");
+    if (!lstatSync(file).isFile()) return missing;
+    const manifest = parsed(readFileSync(file, "utf8"));
+    if (!manifest) return missing;
+    const parts = [closureDigest(directory)];
+    for (const name of [...entry.dependencies].sort()) {
+      let nested = dependencies.get(name);
+      if (!nested) {
+        if (!/^(?:@[\w.-]+\/)?[\w.-]+$/.test(name) || /[.]$/.test(name)) return missing;
+        let path = modules;
+        for (const part of name.split("/")) {
+          path = join(path, part);
+          const stat = lstatSync(path, { throwIfNoEntry: false });
+          if (!stat) { path = ""; break; } // A non-hoisted dependency is already covered by the host tree.
+          assertPlainDirectory(path, stat);
+        }
+        if (!path) continue;
+        nested = closureDigest(path);
+        dependencies.set(name, nested);
+      }
+      parts.push(`${name}:${nested}`);
+    }
+    return { alias, version: typeof manifest.version === "string" ? manifest.version : "", integrity: entry.integrity,
+      closureDigest: digest(parts.join("\0")) };
+  } catch { return missing; }
+}
+
 /** Установленный хост: версия из его манифеста, SRI из lock-файла, отпечаток каталогов. */
 export async function hostIdentity(root: string, alias: string, lockText: string): Promise<HostIdentity | EnvironmentFailure> {
   const lock = parseLock(lockText);
-  if (!lock) return { failure: "lock-unreadable" };
-  const entry = lockEntry(lock, alias);
-  if (!entry) return { failure: `host-lock-entry-missing:${alias}` };
-  const directory = join(root, "node_modules", ...alias.split("/"));
-  const manifest = parsed(await readFile(join(directory, "package.json"), "utf8").catch(() => ""));
-  if (!manifest) return { failure: `host-environment-missing:${alias}` };
-  const identity = await closureDigest(directory);
-  if (!identity) return { failure: `host-environment-missing:${alias}` };
-  const parts = [identity];
-  for (const name of [...entry.dependencies].sort()) {
-    const nested = await closureDigest(join(root, "node_modules", ...name.split("/")));
-    if (nested) parts.push(`${name}:${nested}`);
-  }
-  return {
-    alias,
-    version: typeof manifest.version === "string" ? manifest.version : "",
-    integrity: entry.integrity,
-    closureDigest: digest(parts.join("\0")),
-  };
+  return lock ? installedHost(root, alias, lock, new Map()) : { failure: "lock-unreadable" };
 }
 
 /** Все объявленные алиасы хостов: и принятые базой, и разрешённые дельтой. */
@@ -444,43 +486,56 @@ export async function prepareToolRoot(input: {
   const checkout = resolve(input.checkout);
   const root = resolve(input.root);
   if (!isAbsolute(root)) return { failure: "root-path-invalid" };
-  if (root === checkout || root.startsWith(`${checkout}${sep}`)) return { failure: "root-inside-checkout" };
-  const lockScratch = `${root}.lock`;
-  const cacheDir = `${root}.cache`;
+  const fromCheckout = relative(checkout, root);
+  if (!isAbsolute(fromCheckout) && fromCheckout !== ".." && !fromCheckout.startsWith(`..${sep}`)) return { failure: "root-inside-checkout" };
+  let scratch: string | undefined;
   const deadline = Date.now() + input.deadlineMs;
   let created = false;
   let retained = false;
   try {
     // Существующий путь не удаляется: чужие данные не должны быть стёрты ошибкой в аргументе.
-    if (existsSync(root)) return { failure: "root-exists" };
-    let paths: readonly string[];
-    try {
-      paths = committedPaths(checkout, input.baseSha);
-    } catch (error) {
-      return { failure: error instanceof Error ? error.message : "accepted-tree-unavailable" };
-    }
-    await mkdir(root, { recursive: true });
+    if (lstatSync(root, { throwIfNoEntry: false })) return { failure: "root-exists" };
+    try { assertPlainDirectory(checkout); }
+    catch { return { failure: "accepted-tree-unavailable" }; }
+    progress("measurement-tree", "accepted-blobs");
+    let tree: ReadonlyMap<string, Buffer>;
+    try { tree = readCommittedTree(checkout, input.baseSha, TRUSTED_PATHS, deadline); }
+    catch { return { failure: "accepted-tree-unavailable" }; }
+    await mkdir(dirname(root), { recursive: true });
+    await mkdir(root, { mode: 0o700 });
     created = true;
-    for (const path of paths) {
-      const bytes = gitShow(checkout, input.baseSha, path);
-      if (!bytes) return { failure: `accepted-blob-unavailable:${path}` };
+    const directories = new Set([root]);
+    for (const [path, bytes] of tree) {
       const target = join(root, path);
-      await mkdir(join(target, ".."), { recursive: true });
-      await writeFile(target, bytes);
+      if (!target.startsWith(`${root}${sep}`)) return { failure: "accepted-tree-unavailable" };
+      const parent = dirname(target);
+      if (!directories.has(parent)) { await mkdir(parent, { recursive: true }); directories.add(parent); }
+      await writeFile(target, bytes, { flag: "wx" });
     }
-    const acceptedManifest = await readFile(join(root, "package.json"), "utf8").catch(() => undefined);
-    const acceptedLock = await readFile(join(root, "bun.lock"), "utf8").catch(() => undefined);
+    const acceptedManifest = tree.get("package.json")?.toString("utf8");
+    const acceptedLock = tree.get("bun.lock")?.toString("utf8");
     if (acceptedManifest === undefined) return { failure: "accepted-manifest-unavailable" };
     if (acceptedLock === undefined) return { failure: "accepted-lock-unavailable" };
     // Candidate data is a precondition of measurement, not of the install: refuse a missing
     // catalog/review file or snapshot directory before paying for a full dependency install,
     // so a real install failure can never masquerade as missing candidate data.
-    for (const path of DATA_FILES) if (!existsSync(join(checkout, path))) return { failure: `candidate-data-missing:${path}` };
-    if (!existsSync(join(checkout, SNAPSHOT_DIR))) return { failure: "candidate-baseline-missing" };
+    try {
+      assertPlainDirectory(join(checkout, "src"));
+      assertPlainDirectory(join(checkout, "src/translations"));
+    } catch { return { failure: `candidate-data-missing:${DATA_FILES[0]}` }; }
+    for (const path of DATA_FILES) {
+      if (!lstatSync(join(checkout, path), { throwIfNoEntry: false })?.isFile()) return { failure: `candidate-data-missing:${path}` };
+    }
+    try {
+      let path = checkout;
+      for (const part of SNAPSHOT_DIR.split("/")) { path = join(path, part); assertPlainDirectory(path); }
+    } catch { return { failure: "candidate-baseline-missing" }; }
 
+    scratch = await mkdtemp(join(dirname(root), "omp-tools-"));
+    const cacheDir = join(scratch, "cache");
     const expectation = await expectedLock({
       acceptedManifest, acceptedLock, delta: input.delta,
-      scratch: lockScratch, cacheDir, deadline, registry: input.registry,
+      scratch: join(scratch, "lock"), cacheDir, deadline, registry: input.registry,
     });
     if ("failure" in expectation) return expectation;
     const measurementManifest = manifestWithDelta(acceptedManifest, input.delta);
@@ -488,29 +543,27 @@ export async function prepareToolRoot(input: {
     await writeFile(join(root, "package.json"), measurementManifest, "utf8");
     await writeFile(join(root, "bun.lock"), expectation.lock, "utf8");
 
-    const installArgs = ["install", "--frozen-lockfile", "--ignore-scripts"];
+    // The independent install never restores cached modules. At most it can populate a future
+    // checkout with the same bytes; test registries never produce production cache entries.
+    const publish = input.registry ? undefined : measurementSeed(root, checkout, deadline);
+    const installArgs = ["install", "--frozen-lockfile", "--ignore-scripts", "--backend=copyfile"];
     if (input.registry) installArgs.push(`--registry=${input.registry}`);
     // The package manager is a machine-wide shared resource: two measurement roots installing at
     // the same time (parallel test files, or a real run beside one) make Bun fail intermittently.
     // Serialize just this external step with a bounded wait; a timeout is its own refusal.
-    const installLock = join(tmpdir(), "omp-measurement-install.lock");
-    const lockDeadline = Date.now() + 120_000;
-    let locked = false;
-    while (!locked && Date.now() < lockDeadline) {
-      try { await writeFile(installLock, String(process.pid), { flag: "wx" }); locked = true; }
-      catch { await Bun.sleep(50); }
+    progress("measurement-install", "waiting");
+    const installation = await serializedInstall(() => {
+      progress("measurement-install", "independent-frozen");
+      return spawnBun(root, installArgs, deadline, cacheDir);
+    }, deadline);
+    if (!installation) { progress("measurement-install", "busy"); return { failure: "tools-install-busy" }; }
+    const result = installation.value;
+    if (result.code !== 0) {
+      const refusal = registryFailure(result.stderr, "tools-install-failed");
+      progress("measurement-install", result.stderr === "deadline" ? "timeout" : refusal.failure);
+      return refusal;
     }
-    if (!locked) return { failure: "tools-install-busy" };
-    let installResult: { code: number } | undefined;
-    try {
-      for (let attempt = 0; attempt < 20; attempt++) {
-        installResult = spawnBun(root, installArgs, deadline, cacheDir);
-        if (installResult.code === 0) break;
-        await rm(cacheDir, { recursive: true, force: true });
-        if (attempt < 19) await Bun.sleep(250);
-      }
-    } finally { await rm(installLock, { force: true }); }
-    if (!installResult || installResult.code !== 0) return { failure: "tools-install-failed" };
+    progress("measurement-install", "installed");
 
     // Inject JSON catalog/review data and snapshots, never candidate executable modules.
     // Snapshot deletion must remain observable rather than falling back to accepted copies.
@@ -521,35 +574,44 @@ export async function prepareToolRoot(input: {
     }
     const snapshots = await readdir(join(checkout, SNAPSHOT_DIR)).catch(() => undefined);
     if (!snapshots) return { failure: "candidate-baseline-missing" };
-    // Каталог снимков не входит в принятый код, поэтому его создаёт измерение: базовые снимки — данные
-    // кандидата, и без этого шага писать их было бы некуда.
+    // Only matrix-host's active pairs reach diff-upstream. History is verified independently
+    // against the committed trees, never from this disposable execution directory.
+    const aliases = declaredHostAliases(acceptedManifest, input.delta);
+    const needed = new Set([basename(SUPPORTED_HOSTS)]);
+    for (const { version } of aliases) for (const platform of SNAPSHOT_PLATFORMS) needed.add(basename(snapshotPath(version, platform)));
     await mkdir(join(root, SNAPSHOT_DIR), { recursive: true });
-    const installed = await readdir(join(root, SNAPSHOT_DIR)).catch(() => [] as string[]);
-    for (const name of installed.filter(name => name.endsWith(".json"))) {
-      if (!snapshots.includes(name)) await rm(join(root, SNAPSHOT_DIR, name), { force: true });
-    }
-    for (const name of snapshots.filter(name => name.endsWith(".json")).sort()) {
-      const bytes = await readFile(join(checkout, SNAPSHOT_DIR, name)).catch(() => undefined);
+    for (const name of snapshots) {
+      if (!needed.has(name)) continue;
+      const source = join(checkout, SNAPSHOT_DIR, name);
+      if (!lstatSync(source, { throwIfNoEntry: false })?.isFile()) return { failure: `candidate-baseline-missing:${name}` };
+      const bytes = await readFile(source).catch(() => undefined);
       if (!bytes) return { failure: `candidate-baseline-missing:${name}` };
-      await writeFile(join(root, SNAPSHOT_DIR, name), bytes);
+      await writeFile(join(root, SNAPSHOT_DIR, name), bytes, { flag: "wx" });
     }
 
+    progress("measurement-hash", "installed-hosts");
+    const lock = parseLock(expectation.lock);
+    if (!lock) return { failure: "lock-unreadable" };
+    const dependencies = new Map<string, string>();
     const hosts: HostIdentity[] = [];
-    for (const declared of declaredHostAliases(acceptedManifest, input.delta)) {
-      const identity = await hostIdentity(root, declared.alias, expectation.lock);
+    for (const declared of aliases) {
+      const identity = installedHost(root, declared.alias, lock, dependencies);
       if ("failure" in identity) return identity;
       // Разрешённый пин обязан подтвердиться установленной версией, а не именем алиаса в манифесте.
       if (identity.version !== declared.version) return { failure: `host-identity-mismatch:${declared.alias}` };
       hosts.push(identity);
+      if (Date.now() >= deadline) return { failure: "measurement-deadline-exceeded" };
     }
+    progress("measurement-hash", "verified");
+    publish?.();
+    if (Date.now() >= deadline) return { failure: "measurement-deadline-exceeded" };
     retained = true;
     return { ok: true, root, lock: expectation, hosts };
   } finally {
     // Площадка генерации и кэш — служебные: они убираются на любом исходе. Корень же убирается на любом
     // **отказе**, чтобы неудачная попытка не оставляла мусора; на успехе он остаётся за вызывающим, который
     // обязан освободить его через `dispose`.
-    await rm(lockScratch, { recursive: true, force: true });
-    await rm(cacheDir, { recursive: true, force: true });
+    if (scratch) await rm(scratch, { recursive: true, force: true });
     if (created && !retained) await rm(root, { recursive: true, force: true });
   }
 }
@@ -577,7 +639,7 @@ export async function exportHostSnapshot(input: {
     const output = join(outputRoot, "snapshot.json");
     const child = spawnBun(
       input.root,
-      ["scripts/matrix-registry-worker.ts", input.alias, input.version, input.platform, output],
+      ["--no-env-file", "--no-install", "scripts/matrix-registry-worker.ts", input.alias, input.version, input.platform, output],
       Date.now() + input.deadlineMs,
     );
     if (child.code !== 0) return { failure: `host-export-failed:${input.alias}` };
@@ -605,6 +667,4 @@ export async function exportHostSnapshot(input: {
 export async function dispose(root: string): Promise<void> {
   const target = resolve(root);
   await rm(target, { recursive: true, force: true });
-  await rm(`${target}.lock`, { recursive: true, force: true });
-  await rm(`${target}.cache`, { recursive: true, force: true });
 }

@@ -224,13 +224,15 @@ test("owned readonly fixture teardown unlinks both junctions without touching ex
 
 
 test("unavailable host returns safe-pending without changing previous install", () => fixture(async root => {
-  const receipt = await runUpdate({ ...options(root), executable: join(root, "missing.exe") });
+  const receipt = await runUpdate({ ...options(root), pin: await packageFixture(root), executable: join(root, "missing.exe") });
   expect(receipt.phase).toBe("safe-pending");
   expect(receipt.smokePassed).toBe(false);
   expect(receipt.refusal).toBe("host-unavailable-or-unverifiable");
 }));
 test("mismatched actual host returns safe-pending without changing previous install", () => fixture(async root => {
-  const receipt = await runUpdate({ ...options(root), pin: { ...pin, supportedPairs: [{ hostVersion: "0.0.1", platform: process.platform as "win32" }] } });
+  const unsupported = { ...await packageFixture(root), supportedPairs: [{ hostVersion: "0.0.1", platform: process.platform as "win32" }] };
+  await writeFile(join(root, "release-pin.json"), JSON.stringify(unsupported));
+  const receipt = await runUpdate({ ...options(root), pin: unsupported });
   expect(receipt.phase).toBe("safe-pending");
   expect(receipt.refusal).toBe("host-pair-unsupported");
 }));
@@ -248,8 +250,14 @@ for (const field of ["tag", "commitSha", "assetId", "sha256"] as const) {
     const receipt = await runUpdate(options(root));
     expect(receipt.phase).toBe("blocked");
     expect(receipt.refusal).toBe("release-pin-mismatch");
+    await expect(lstat(join(root, "stage"))).rejects.toMatchObject({ code: "ENOENT" });
   }));
 }
+test("a mismatched release is blocked before probing even an unavailable host", () => fixture(async root => {
+  await writeFile(join(root, "release-pin.json"), JSON.stringify({ ...pin, assetId: 99 }));
+  const result = await runUpdate({ ...options(root), executable: join(root, "missing.exe") });
+  expect(result).toMatchObject({ phase: "blocked", refusal: "release-pin-mismatch", smokePassed: false });
+}));
 test("malformed fixed release identifiers block staging", () => fixture(async root => {
   const invalid = { ...pin, tag: "latest", commitSha: "main", assetId: -1 };
   await writeFile(join(root, "release-pin.json"), JSON.stringify(invalid));
@@ -283,6 +291,28 @@ test("stage verifies native manager in disposable profile without activation", (
   expect(receipt.smokePassed).toBe(true);
   expect(JSON.parse(await readFile(join(root, "stage", "package", "package.json"), "utf8")).version).toBe("0.2.1");
   expect(await readFile(join(root, "stage", "package", "README.en.md"), "utf8")).toBe("# English installation guide");
+}), 60_000);
+
+test("a compatibility refusal cannot be replaced by a second successful startup", () => fixture(async root => {
+  const marker = join(root, "first-start");
+  const fixed = await packageFixture(root, {
+    "package/package.json": JSON.stringify({ name: "omp-settings-ru", version: "0.2.1", files: ["src"], omp: { extensions: ["./src/index.ts"] } }),
+    "package/src/index.ts": `import {existsSync,writeFileSync} from "node:fs";
+      export default function() {
+        const path = ${JSON.stringify(marker)};
+        if (!existsSync(path)) {
+          writeFileSync(path, "refused");
+          process.stderr.write("omp-settings-ru: unsupported host\\n");
+        }
+      }`,
+  });
+  const result = await runUpdate({ ...options(root), pin: fixed });
+  expect(await readFile(marker, "utf8")).toBe("refused");
+  expect(result).toMatchObject({ phase: "staged", smokePassed: false, refusal: "isolated-startup-verification-failed" });
+  expect(await Bun.file(join(root, "verification-complete.json")).exists()).toBe(false);
+  const attempts = (await readdir(join(root, "stage"))).filter(name => /^startup-.*\.json$/.test(name));
+  expect(attempts).toHaveLength(1);
+  expect(JSON.parse(await readFile(join(root, "stage", attempts[0]!), "utf8")).refusal).toContain("compatibility-refusal-observed");
 }), 60_000);
 
 test("identical owned stage resumes and refuses changed staged bytes", () => fixture(async root => {

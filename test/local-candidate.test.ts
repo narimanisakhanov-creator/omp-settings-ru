@@ -10,7 +10,8 @@ import type { BaselineSnapshot } from "../src/report";
 import { computeSourceHash } from "../src/source";
 import type { LocalePack } from "../src/translations/types";
 import { validateBundle, writeBundleManifest, type Candidate } from "../scripts/maintenance/actions-bundle";
-import { nextLocalVersion, prepareLocalCandidate, recoverLocalCandidate } from "../scripts/maintenance/local-candidate";
+import { confirmLocalVersion, nextLocalVersion, prepareLocalCandidate, recoverLocalCandidate } from "../scripts/maintenance/local-candidate";
+import { openTranslations } from "../scripts/maintenance/local-translations";
 import { validatePolicy } from "../scripts/maintenance/policy";
 
 const policy = validatePolicy(rawPolicy);
@@ -27,6 +28,7 @@ afterEach(() => { mock.restore(); });
 // Only the public endpoints for the first pending release exist. Never fall through to real fetch.
 function upstream() {
   const npm = "https://registry.npmjs.org/@oh-my-pi%2F";
+  const requests: string[] = [];
   const metadata = {
     "dist-tags": { latest: "18.13.3" },
     versions: Object.fromEntries(["18.13.5", "18.13.1", "18.13.4", "18.13.2", "18.13.6-rc.1", "18.13.3"].map(version => [version, { version }])),
@@ -39,6 +41,7 @@ function upstream() {
   spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
     if (init?.redirect !== "error" || !init.signal || new Headers(init.headers).has("authorization")) return new Response(null, { status: 403 });
     const url = String(input);
+    requests.push(url);
     if (url === `${npm}pi-coding-agent`) return Response.json(metadata);
     for (const [name, pkg] of packages) if (url === `${npm}${name}/18.13.4`) return Response.json(pkg);
     if (url === "https://api.github.com/repos/can1357/oh-my-pi/releases/tags/v18.13.4") {
@@ -46,8 +49,25 @@ function upstream() {
     }
     return new Response(null, { status: 404 });
   }) as typeof fetch);
-  return { metadata, packages, assets };
+  return { metadata, packages, assets, requests };
 }
+
+test("a pinned retry checks every companion and native asset without selecting from a moved registry window", async () => {
+  const {metadata, packages, assets, requests} = upstream();
+  delete metadata.versions["18.13.4"];
+  await confirmLocalVersion("18.13.4");
+  expect(requests).toEqual([
+    "https://registry.npmjs.org/@oh-my-pi%2Fpi-coding-agent/18.13.4",
+    "https://registry.npmjs.org/@oh-my-pi%2Fpi-natives/18.13.4",
+    "https://registry.npmjs.org/@oh-my-pi%2Fpi-tui/18.13.4",
+    "https://registry.npmjs.org/@oh-my-pi%2Fpi-utils/18.13.4",
+    "https://api.github.com/repos/can1357/oh-my-pi/releases/tags/v18.13.4",
+  ]);
+  assets.splice(1, 1);
+  await expect(confirmLocalVersion("18.13.4")).rejects.toThrow("native-asset-unavailable");
+  packages.get("pi-utils")!.version = "18.13.5";
+  await expect(confirmLocalVersion("18.13.4")).rejects.toThrow("companion-package-invalid");
+});
 
 test("local discovery follows the full stable window above a stale latest and stops when caught up", async () => {
   const { metadata } = upstream();
@@ -143,7 +163,8 @@ test("a failed stage checkpoint stops preparation without exposing credentials o
 
 for (const stage of ["prepare", "recover"] as const) test(`${stage} runs with an owned profile and never hands operator settings to a worker`, async () => {
   await isolated(async (checkout, root) => {
-    const settings = { OMP_LOCAL_GITLEAKS: "scanner", GH_CONFIG_DIR: "operator-gh", PI_CODING_AGENT_DIR: "operator-omp", npm_config_cache: "operator-cache", PRIVATE_FIXTURE: "operator-value" };
+    const settings = { OMP_LOCAL_GITLEAKS: "scanner", GH_CONFIG_DIR: "operator-gh", PI_CODING_AGENT_DIR: "operator-omp", npm_config_cache: "operator-cache", PRIVATE_FIXTURE: "operator-value",
+      OMP_LOCAL_PROGRESS_DIR: join(dirname(root), "progress"), OMP_LOCAL_CACHE_DIR: join(dirname(root), "cache"), OMP_LOCAL_INSTALLATION_ID: "1".repeat(32) };
     const previous = Object.entries(settings).map(([name]) => [name, process.env[name]] as const);
     const originalHome = process.env.HOME;
     const workers: { env: Record<string, string>; profile?: string; args: string[] }[] = [];
@@ -176,6 +197,9 @@ for (const stage of ["prepare", "recover"] as const) test(`${stage} runs with an
       expect(env.GIT_CONFIG_GLOBAL).toBe(process.platform === "win32" ? "NUL" : "/dev/null");
       expect(env.GIT_CONFIG_NOSYSTEM).toBe("1");
       expect(env.OMP_LOCAL_ACCEPTED_SHA).toBe(baseSha);
+      expect(env.OMP_LOCAL_PROGRESS_DIR).toBe(settings.OMP_LOCAL_PROGRESS_DIR);
+      expect(env.OMP_LOCAL_CACHE_DIR).toBe(settings.OMP_LOCAL_CACHE_DIR);
+      expect(env.OMP_LOCAL_INSTALLATION_ID).toBe(settings.OMP_LOCAL_INSTALLATION_ID);
       expect(Object.keys(env).filter(key => /^(?:GH_|GITHUB_|MAINTENANCE_|PRIVATE_FIXTURE|OMP_LOCAL_GITLEAKS)/i.test(key))).toEqual([]);
       expect(JSON.stringify([env, args])).not.toContain(model.MAINTENANCE_API_KEY);
       const home = realpathSync.native(env.HOME!);
@@ -203,7 +227,7 @@ const catalogFile = (root: string) => join(root, "data/src/translations/ru-catal
 // Stand in for the expensive clone/verify subprocesses, not the bundle, translator, model client or cache.
 function preparedWorkers(settings: BaselineSnapshot["settings"], catalog: LocalePack["settings"] = {}) {
   const workers: { args: string[]; env: Record<string, string> }[] = [];
-  const plan = { platform: "win32", verifyFailure: "", workers };
+  const plan = { platform: "win32", verifyFailure: "", refreshFailure: "", workers };
   spyOn(Bun, "spawn").mockImplementation(((args: string[], options: {
     env: Record<string, string>; ipc(message: unknown, worker: { disconnect(): void }): void;
   }) => {
@@ -219,10 +243,11 @@ function preparedWorkers(settings: BaselineSnapshot["settings"], catalog: Locale
         await writeFile(filename, JSON.stringify({ locale: "ru", settings: catalog }));
         await writeFile(join(dirname(filename), "variant-review.json"), JSON.stringify({ variants: [] }));
         await writeBundleManifest(root, { ...candidate, headSha: undefined, baseSha: args.at(-3)!, upstreamVersion: version, runId: args.at(-1)! });
-      } else if (stage !== "verify") throw new Error("unexpected worker");
+      } else if (stage !== "verify" && stage !== "refresh") throw new Error("unexpected worker");
       const { promise, resolve } = Promise.withResolvers<number>();
-      if (stage === "verify" && plan.verifyFailure) options.ipc({ reason: plan.verifyFailure }, { disconnect: () => resolve(1) });
-      else options.ipc({ value: stage === "prepare" ? "0.11.0" : "b".repeat(40) }, { disconnect: () => resolve(0) });
+      const reason = stage === "verify" ? plan.verifyFailure : stage === "refresh" ? plan.refreshFailure : "";
+      if (reason) options.ipc({ reason }, { disconnect: () => resolve(1) });
+      else options.ipc({ value: stage === "prepare" ? "0.11.0" : stage === "refresh" ? args.at(-3) : "b".repeat(40) }, { disconnect: () => resolve(0) });
       return promise;
     })();
     return { exited, signalCode: null };
@@ -272,6 +297,10 @@ test("a covered source reaches isolated verification without a model or a privat
 });
 
 for (const [failure, expected] of [
+  ["registry-network-unavailable", "registry-network-unavailable"],
+  ["github-network-unavailable", "github-network-unavailable"],
+  ["github-http-503", "github-http-503"],
+  ["github-network-unavailable:private-detail", "candidate-worker-failed"],
   ["verify-test-exit-1-file-123456abcdef-case-1234567890abcdef", "verify-test-exit-1-file-123456abcdef-case-1234567890abcdef"],
   ["verify-smoke-panel-timeout-exit-143", "verify-smoke-panel-timeout-exit-143"],
   ["verify-test-exit-1-file-123456abcdef-case-private-response", "candidate-worker-failed"],
@@ -344,7 +373,7 @@ test("pause and 403 between rejected drafts preserve the three-draft limit until
   });
 });
 
-test("a changed source, base or upstream cannot inherit or resurrect an older candidate's text", async () => {
+test("only the exact paid source, base and version can be reused without a proven migration", async () => {
   await isolated(async (checkout, root) => {
     const settings = { mode };
     preparedWorkers(settings);
@@ -359,11 +388,67 @@ test("a changed source, base or upstream cannot inherit or resurrect an older ca
     await run("other-base", "c".repeat(40));
     await run("other-version", "c".repeat(40), "18.13.5");
     await run("original");
-    expect(paths).toEqual(["mode", "mode", "mode", "mode", "mode"]);
-    expect((await Bun.file(catalogFile(join(progress.root, "original"))).json()).settings.mode.variants[0].label).toBe("Пять");
+    expect(paths).toEqual(["mode", "mode", "mode", "mode"]);
+    expect((await Bun.file(catalogFile(join(progress.root, "original"))).json()).settings.mode.variants[0].label).toBe("Два");
   });
 });
 
+test("a 429 crossing midnight rechecks live snapshots before retry and a failed refresh leaves no pending payment", async () => {
+  await isolated(async (checkout, root) => {
+    const plan = preparedWorkers({mode});
+    plan.refreshFailure = "candidate-source-drift";
+    const progress = progressFor(root);
+    let now = Date.UTC(2027, 0, 1, 23, 59, 59);
+    spyOn(Date, "now").mockImplementation(() => now);
+    const send = spyOn(globalThis, "fetch").mockImplementation((async (_url: unknown) => {
+      if (now < Date.UTC(2027, 0, 2)) {
+        now += 2_000;
+        return new Response(null, {status: 429});
+      }
+      return reply({label: "Режим", description: "Текущий режим"});
+    }) as typeof fetch);
+    const run = (name: string) => prepareLocalCandidate(checkout, join(progress.root, name), baseSha, "18.13.4", policy, async () => {}, model, progress);
+    await expect(run("midnight")).rejects.toThrow("candidate-source-drift");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(plan.workers.map(worker => worker.args.at(-5))).toEqual(["prepare", "refresh"]);
+    expect(await run("fresh")).toBe("b".repeat(40));
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+});
+
+test("a lost provider response cannot be bought again after reopen, a technical commit or manual retry", async () => {
+  await isolated(async (checkout, root) => {
+    preparedWorkers({mode});
+    const network = spyOn(globalThis, "fetch").mockRejectedValue(new Error("unconfirmed transport"));
+    const progress = progressFor(root);
+    const run = (name: string, base: string) => prepareLocalCandidate(checkout, join(progress.root, name), base, "18.13.4", policy, async () => {}, model, progress);
+    await expect(run("lost", baseSha)).rejects.toThrow("model-result-unconfirmed");
+    await expect(run("automatic", baseSha)).rejects.toThrow("model-result-unconfirmed");
+    progress.retryBlocked = true;
+    await expect(run("manual", baseSha)).rejects.toThrow("model-result-unconfirmed");
+    await expect(run("new-base", "c".repeat(40))).rejects.toThrow("model-result-unconfirmed");
+    expect(network).toHaveBeenCalledTimes(1);
+  });
+});
+
+test("corrupting legacy paid rows prevents a partial rebase or a paid fallback", async () => {
+  await isolated(async (checkout, root) => {
+    preparedWorkers({first: mode, second: mode});
+    const approved = { label: "Первый", description: "Текущий режим" };
+    const calls = transport(reply(approved), reply(approved));
+    const progress = progressFor(root);
+    await prepareLocalCandidate(checkout, root, baseSha, "18.13.4", policy, async () => {}, model, progress);
+    const db = new Database(join(progress.root, "local-translations.sqlite"));
+    try { db.run("UPDATE translations SET digest = 'forged' WHERE path='second'"); }
+    finally { db.close(); }
+    expect(() => openTranslations(progress.root, "c".repeat(40), "18.13.4", true, {from: baseSha})).toThrow("translation-cache-invalid");
+    const inspected = new Database(join(progress.root, "local-translations.sqlite"), {readonly: true});
+    try {
+      expect(inspected.query("SELECT base, path FROM translations ORDER BY path").all()).toEqual([{base: baseSha, path: "first"}, {base: baseSha, path: "second"}]);
+    } finally { inspected.close(); }
+    expect(calls).toEqual(["first", "second"]);
+  });
+});
 test("a cache row cannot add provenance, change technical literals or trigger a paid replacement", async () => {
   await isolated(async (checkout, root) => {
     preparedWorkers({ mode });

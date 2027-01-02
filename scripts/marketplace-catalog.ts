@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { diagnostic, diagnosticDownload, githubCommandMetadata, githubFailure } from "./maintenance/diagnostics";
+import { secretFreeEnvironment } from "./maintenance/policy";
 
 export interface MarketplaceGithubSource {
   readonly source: "github";
@@ -249,6 +250,17 @@ export function selectRelease(rows: unknown, tag: string): unknown {
   return found;
 }
 
+// Local release commands use the OS keyring. Hosted callers may supply a dedicated token.
+function githubEnvironment(token?: string) {
+  const env = secretFreeEnvironment();
+  if (token) env.GH_TOKEN = token;
+  else if (!process.env.OMP_LOCAL_ACCEPTED_SHA) {
+    if (process.env.GH_TOKEN) env.GH_TOKEN = process.env.GH_TOKEN;
+    if (process.env.GITHUB_TOKEN) env.GITHUB_TOKEN = process.env.GITHUB_TOKEN;
+  }
+  return env;
+}
+
 /**
  * Download a release asset through the authenticated API.
  *
@@ -257,7 +269,7 @@ export function selectRelease(rows: unknown, tag: string): unknown {
  */
 export async function downloadReleaseAsset(repository: string, assetId: number, token?: string): Promise<Uint8Array> {
   const started = performance.now();
-  const result = Bun.spawnSync(["gh", "api", `repos/${repository}/releases/assets/${assetId}`, "-H", "Accept: application/octet-stream"], {env: token ? {...process.env, GH_TOKEN: token} : process.env, stdout: "pipe", stderr: "pipe", timeout: 180_000});
+  const result = Bun.spawnSync(["gh", "api", `repos/${repository}/releases/assets/${assetId}`, "-H", "Accept: application/octet-stream"], {env: githubEnvironment(token), stdout: "pipe", stderr: "pipe", timeout: 180_000});
   const failure = result.exitCode === 0 ? {} : githubFailure(result.stderr.toString());
   diagnostic("github-command", { route: "repos/{owner}/{repo}/releases/assets/{asset_id}", method: "GET", ...failure, elapsedMs: Math.round(performance.now() - started), exitCode: result.exitCode });
   if (result.exitCode !== 0) throw new Error(`marketplace-asset-download-failed:${failure.httpStatus ?? failure.networkCategory ?? "command"}`);
@@ -288,7 +300,7 @@ export function checkRunOutcome(rows: unknown, sha: string): CheckRunOutcome {
 
 export function runGh(args: string[], token?: string): string {
   const started = performance.now();
-  const result = Bun.spawnSync(["gh", "api", ...args], { env: token ? {...process.env, GH_TOKEN: token} : process.env, stdout: "pipe", stderr: "pipe", timeout: 30000 });
+  const result = Bun.spawnSync(["gh", "api", ...args], { env: githubEnvironment(token), stdout: "pipe", stderr: "pipe", timeout: 30000 });
   const failure = result.exitCode === 0 ? {} : githubFailure(result.stderr.toString());
   diagnostic("github-command", { ...githubCommandMetadata(["api", ...args]), ...failure, elapsedMs: Math.round(performance.now() - started), exitCode: result.exitCode });
   if (result.exitCode !== 0) throw new Error(`marketplace-github-api-failed:${failure.httpStatus ?? failure.networkCategory ?? "command"}`);

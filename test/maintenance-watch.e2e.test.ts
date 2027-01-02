@@ -310,6 +310,18 @@ describe("local maintenance watcher", () => {
     expect(JSON.parse(await readFile(state, "utf8")).private).toBe("fixture-private-value");
     expect(s.tick(["Status"])).toMatchObject({ code: 0, installed: true, watcherPath: s.script, configPath: s.config, acceptedSha: accepted,
       taskInfo: { lastTaskResult: 1 }, state: { stage: "verify", failures: 1 } });
+    const at = Date.now() - 15000;
+    const dir = join(s.runtime, "progress", `${at}-2147483647-1.2.3`);
+    await mkdir(dir, { recursive: true });
+    const logPath = join(dir, "timings.jsonl");
+    const events = [{ at, stage: "prepare" }, { at: at + 1234, stage: "verify", reason: "running" }];
+    await writeFile(logPath, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+    expect(s.tick(["Status"]).progress).toMatchObject({ stage: "verify", interrupted: true, delay: "controller-interrupted", completedMs: { prepare: 1234 } });
+    events.push({ at: at + 6234, stage: "released" });
+    await writeFile(logPath, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+    expect(s.tick(["Status"]).progress).toMatchObject({ stage: "released", elapsedMs: 6234, interrupted: false, completedMs: { verify: 5000 } });
+    await writeFile(logPath, JSON.stringify({ at, stage: "ghp_not_for_the_log" }));
+    expect(s.tick(["Status"]).progressInvalid).toBe(true);
     await writeFile(state, "{bad json");
     expect(s.tick(["Status"])).toMatchObject({ state: null, stateInvalid: true });
     expect(await readFile(state, "utf8")).toBe("{bad json");
@@ -321,12 +333,19 @@ describe("local maintenance watcher", () => {
     expect(s.tick(["DryRun"])).toMatchObject({ code: 0, dryRun: true });
     expect(existsSync(s.log)).toBe(false);
     expect(existsSync(join(s.runtime, "local-state.json"))).toBe(false);
+    const seal = join(s.runtime, "cache.dpapi");
+    expect(existsSync(seal)).toBe(false);
     expect(s.tick(["Once", "RetryBlocked"], "refuse")).toMatchObject({ code: 1, exitCode: 1, decision: "blocked", reason: "model-http-402" });
+    expect((await stat(seal)).size).toBeGreaterThan(32);
+    await writeFile(seal, "untrusted");
+    expect(s.tick(["Once"])).toMatchObject({ code: 1, decision: "local-cache-key-invalid" });
     const calls = await s.calls();
     expect(calls).toHaveLength(2);
     expect(calls[0]).toMatchObject({ cwd: s.snapshot, args: ["--dry-run", "--state-dir", s.runtime], sha: accepted, key: false, model: false, url: false });
     expect(calls[1].args).toEqual(["--apply", "--state-dir", s.runtime, "--retry-blocked"]);
-    expect(JSON.parse(await readFile(s.log, "utf8"))).toMatchObject({ decision: "blocked", reason: "model-http-402", exitCode: 1 });
+    const attempts = (await readFile(s.log, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+    expect(attempts).toEqual([expect.objectContaining({ decision: "blocked", reason: "model-http-402", exitCode: 1 }),
+      expect.objectContaining({ decision: "local-cache-key-invalid", exitCode: 1 })]);
   }, shortScenario);
 
   it("fails closed on a malformed last line or a hung CLI instead of reporting the earlier success", async () => {

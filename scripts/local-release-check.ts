@@ -1,15 +1,20 @@
 import { createHash } from "node:crypto";
 import { accessSync, constants, createReadStream, lstatSync, realpathSync } from "node:fs";
-import { lstat, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
+import { availableParallelism, freemem } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import config from "../maintenance.config.json";
 import { repositoryViolations } from "./check-repository";
-import { fixedHostAssetName, selectFixedHostAsset, verifyFixedHostBytes } from "./ci/prepare-host";
+import { fixedHostAssetName, selectFixedHostAsset } from "./ci/prepare-host";
 import { extractPackageArchive, runInstalledSmoke, verifyArtifactBinding } from "./installed-smoke";
 import { buildLocalReleaseAssets, type LocalReleaseAssets } from "./local-release-assets";
 import { runTrusted } from "./maintenance/actions-candidate";
 import { isLocalCheckFailure, runVerificationCheck } from "./maintenance/actions-verify";
+import { installFrozen } from "./maintenance/dependency-cache";
 import { asRecord, parseStrictJSON } from "./maintenance/json";
+import { cacheWorkerEnv } from "./maintenance/local-cache-seal";
+import { progress } from "./maintenance/local-progress";
+import { nativeBytes } from "./maintenance/native-cache";
 import { SUPPORTED_HOSTS, SUPPORT_WINDOW_SIZE, validateSupportedHostsManifest } from "./maintenance/paths";
 import { GIT_NULL_CONFIG, secretFreeEnvironment, validatePolicy } from "./maintenance/policy";
 import { CATALOG_ASSET, catalogIdentity, sha256Bytes } from "./marketplace-catalog";
@@ -121,15 +126,20 @@ function scan(scanner: string, cwd: string, env: Record<string, string>, commitS
 
 async function prepareHost(scratch: string, version: string): Promise<NativeHost> {
   fixedHostAssetName(version, process.platform, process.arch);
+  progress("release-host-metadata");
   const metadata = await fetch(`https://api.github.com/repos/can1357/oh-my-pi/releases/tags/v${version}`, {
-    credentials: "omit", redirect: "error", signal: AbortSignal.timeout(deadlines.command), headers: { Accept: "application/vnd.github+json" },
+    credentials: "omit", redirect: "error", signal: AbortSignal.timeout(deadlines.command),
+    headers: { Accept: "application/vnd.github+json", "Cache-Control": "no-cache" },
   });
   if (metadata.status !== 200) throw new Error("fixed-host-release-unavailable");
   const asset = selectFixedHostAsset(await metadata.json(), version, process.platform, process.arch);
-  const response = await fetch(asset.browser_download_url, { credentials: "omit", signal: AbortSignal.timeout(300_000) });
-  if (response.status !== 200) throw new Error("fixed-host-download-failed");
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  const executableSha256 = verifyFixedHostBytes(bytes, asset);
+  const bytes = await nativeBytes(asset, async () => {
+    const response = await fetch(asset.browser_download_url, { credentials: "omit", signal: AbortSignal.timeout(300_000) });
+    if (response.status !== 200) throw new Error("fixed-host-download-failed");
+    return new Uint8Array(await response.arrayBuffer());
+  });
+  progress("release-host-stage");
+  const executableSha256 = asset.digest.slice("sha256:".length);
   const directory = join(scratch, version);
   await mkdir(directory, { mode: 0o700 });
   const executable = join(directory, executableName);
@@ -140,7 +150,8 @@ async function prepareHost(scratch: string, version: string): Promise<NativeHost
 async function verifyHost(scratch: string, version: string, host: NativeHost): Promise<void> {
   fixedHostAssetName(version, process.platform, process.arch);
   const path = join(scratch, version, executableName);
-  if (host.executable !== path || !(await lstat(path)).isFile() || relative(path, await realpath(path))) throw new Error("fixed-host-path-invalid");
+  const file = await lstat(path);
+  if (host.executable !== path || !file.isFile() || file.nlink !== 1 || relative(path, await realpath(path))) throw new Error("fixed-host-path-invalid");
   const hash = createHash("sha256");
   for await (const chunk of createReadStream(path)) hash.update(chunk);
   if (hash.digest("hex") !== host.executableSha256) throw new Error("fixed-host-integrity-failed");
@@ -184,6 +195,44 @@ function distributionProof(text: string, home: string, version: string, contentH
   }
 }
 
+// A pipe failure must not release a profile (or the whole checkout) under a still-running child.
+async function workerOutput(child: { exited: Promise<number>; stdout: ReadableStream<Uint8Array> }) {
+  const [exit, output] = await Promise.allSettled([child.exited, new Response(child.stdout).text()]);
+  if (exit.status === "rejected" && output.status === "rejected") throw new AggregateError([exit.reason, output.reason], "local-worker-output-failed");
+  if (exit.status === "rejected") throw exit.reason;
+  if (output.status === "rejected") throw output.reason;
+  return [exit.value, output.value] as const;
+}
+
+// runInstalledSmoke contains synchronous native/PTY spawns. A separate process keeps each
+// pair truly concurrent without sharing TEMP, sentinel variables, or a writable plugin tree.
+async function installed(scratch: string, version: string, host: NativeHost, plugin: string, contentHash: string) {
+  const directory = join(scratch, version);
+  if (!(await lstat(directory)).isDirectory() || relative(directory, await realpath(directory))) throw new Error("fixed-host-path-invalid");
+  const home = join(directory, "installed");
+  await mkdir(home, { mode: 0o700 });
+  await cp(plugin, join(home, "package"), { recursive: true, force: false, errorOnExist: true });
+  const child = Bun.spawn([process.execPath, "--no-install", "--no-env-file", import.meta.path, "--installed", version, host.executableSha256], {
+    cwd: home, env: isolatedEnvironment(home), stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: deadlines.verification,
+  });
+  const [code, output] = await workerOutput(child);
+  if (code !== 0 || child.signalCode) throw new Error(workerRefusal(output.trim()));
+  const invalid = new Error("installed-panel-proof-invalid");
+  let proof;
+  try { proof = asRecord(parseStrictJSON(output)); } catch { throw invalid; }
+  const isolation = asRecord(proof?.isolation);
+  if (proof?.passed !== true || proof.installedPanel !== true || proof.hostVersion !== version || proof.platform !== process.platform ||
+      proof.contentHash !== contentHash || proof.executableSha256 !== host.executableSha256 || isolation?.homeIsolated !== true ||
+      isolation.ambientCredentialInherited !== false || isolation.providerRoundTrip !== false || !Array.isArray(proof.observations)) throw invalid;
+  const observed = new Set<string>();
+  for (const raw of proof.observations) {
+    const item = asRecord(raw);
+    if (typeof item?.kind !== "string" || typeof item.output !== "string") throw invalid;
+    if (item.output) observed.add(item.kind);
+  }
+  if (["ru-panel", "en-panel", "ru-reapplied", "fresh-english-no-extensions"].some(kind => !observed.has(kind))) throw invalid;
+}
+
 async function distribution(checkout: string, scratch: string, version: string, host: NativeHost, contentHash: string,
   catalog?: { path: string; release: LocalReleaseAssets }): Promise<void> {
   await verifyHost(scratch, version, host);
@@ -194,10 +243,54 @@ async function distribution(checkout: string, scratch: string, version: string, 
   // The smoke also uses tmpdir() for its two fixture repositories. Own them from the start;
   // never remove a directory named by a child report.
   const child = Bun.spawn(command, { cwd: home, env: isolatedEnvironment(home), stdout: "pipe", stderr: "ignore", timeout: deadlines.verification });
-  const [code, output] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+  const [code, output] = await workerOutput(child);
   if (code !== 0 || child.signalCode) throw new Error(catalog ? "distribution-catalog-failed" : "distribution-source-failed");
   distributionProof(output, home, version, contentHash, catalog?.release);
   await verifyHost(scratch, version, host);
+}
+
+/** Run complete host batches with a barrier between installed and source checks. Keep at
+ * least two logical cores per native session and headroom for two PTY/host process trees. */
+export async function runHostChecks<T>(hosts: readonly T[], checkInstalled: (host: T) => Promise<void>, checkSource: (host: T) => Promise<void>,
+  cpus = availableParallelism(), memory = freemem()): Promise<void> {
+  const width = cpus >= 4 && memory >= 4 * 1024 ** 3 ? 2 : 1;
+  for (let offset = 0; offset < hosts.length; offset += width) {
+    const batch = hosts.slice(offset, offset + width);
+    const reason = batch.length === 2 ? "parallel-pair" : width === 2 ? "single-host" : cpus < 4 ? "limited-cpu" : "low-memory";
+    for (const [stage, check] of [["release-host-installed", checkInstalled], ["release-host-source", checkSource]] as const) {
+      progress(stage, reason);
+      const results = await Promise.allSettled(batch.map(async host => check(host)));
+      const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+      if (failures.length === 1) throw failures[0];
+      if (failures.length > 1) {
+        const reasons = failures.map(error => workerRefusal(error instanceof Error ? error.message : ""));
+        throw new AggregateError(failures, `local-host-pair-${reasons.join("-and-")}`);
+      }
+    }
+  }
+}
+
+const workerKeys = ["OMP_LOCAL_CACHE_DIR", "OMP_LOCAL_PROGRESS_DIR", "OMP_LOCAL_ACCEPTED_SHA", "OMP_LOCAL_INSTALLATION_ID"] as const;
+
+// npm pack, tar and the artifact's git probes inherit the worker's environment. Keep the
+// controller bindings out of that entire serial phase; the seal was consumed at import.
+async function preparePackage(checkout: string, staging: string, scratch: string, commitSha: string, treeHash: string, version: string) {
+  const bindings: Record<string, string> = {};
+  for (const key of workerKeys) {
+    const value = process.env[key];
+    if (value !== undefined) bindings[key] = value;
+    delete process.env[key];
+  }
+  try {
+    const release = await buildLocalReleaseAssets(checkout, staging, commitSha);
+    if (release.hostVersion !== version) throw new Error("release-host-version-mismatch");
+    const archive = release.assets.find(asset => asset.name === `omp-settings-ru-${release.version}.tgz`);
+    if (!archive) throw new Error("release-archive-missing");
+    const archivePath = join(staging, archive.name);
+    const binding = await verifyArtifactBinding({ sourceDirectory: checkout, headSha: commitSha, treeHash, archivePath, archiveSha256: archive.sha256 });
+    const plugin = await extractPackageArchive({ archivePath, targetDirectory: join(scratch, "package"), archiveSha256: archive.sha256, contentHash: binding.contentHash });
+    return { release, binding, plugin };
+  } finally { Object.assign(process.env, bindings); }
 }
 
 async function verify(checkout: string, staging: string, scratch: string, commitSha: string, scanner: string, alreadyVerified: boolean): Promise<CheckedLocalRelease> {
@@ -207,45 +300,46 @@ async function verify(checkout: string, staging: string, scratch: string, commit
   if (pkg?.packageManager !== `bun@${Bun.version}`) throw new Error("local-bun-version-mismatch");
   const manifest = validateSupportedHostsManifest(parseStrictJSON(await readFile(join(checkout, SUPPORTED_HOSTS), "utf8")));
   if (manifest.versions.length !== SUPPORT_WINDOW_SIZE) throw new Error("local-support-window-incomplete");
+  progress("release-scan-history");
   scan(scanner, checkout, env, commitSha);
-  const release = await buildLocalReleaseAssets(checkout, staging, commitSha);
-  if (release.hostVersion !== manifest.versions.at(-1)?.version) throw new Error("release-host-version-mismatch");
-  const archive = release.assets.find(asset => asset.name === `omp-settings-ru-${release.version}.tgz`);
-  if (!archive) throw new Error("release-archive-missing");
-  const archivePath = join(staging, archive.name);
-  const binding = await verifyArtifactBinding({ sourceDirectory: checkout, headSha: commitSha, treeHash, archivePath, archiveSha256: archive.sha256 });
-  const plugin = await extractPackageArchive({ archivePath, targetDirectory: join(scratch, "package"), archiveSha256: archive.sha256, contentHash: binding.contentHash });
+  progress("release-package");
+  const { release, binding, plugin } = await preparePackage(checkout, staging, scratch, commitSha, treeHash, manifest.versions.at(-1)!.version);
+  progress("release-scan-package");
   scan(scanner, plugin.directory, env);
   cleanTree(checkout, commitSha, env, false);
 
-  try { await runTrusted(checkout, [process.execPath, "install", "--frozen-lockfile", "--ignore-scripts"], deadlines.verification, env); }
-  catch { throw new Error("local-dependency-install-failed"); }
+  progress("release-install");
+  let dependencies: string | undefined;
+  try {
+    dependencies = await installFrozen(checkout, async () => {
+      const args = [process.execPath, "install", "--frozen-lockfile", "--ignore-scripts"];
+      if (process.env.OMP_LOCAL_CACHE_DIR) args.push("--backend=copyfile");
+      await runTrusted(checkout, args, deadlines.verification, env);
+    });
+  } catch { throw new Error("local-dependency-install-failed"); }
   cleanTree(checkout, commitSha, env, true);
   const pinned = await prepareHost(scratch, release.hostVersion);
   if (!alreadyVerified) {
+    progress("release-check");
     await verifyHost(scratch, release.hostVersion, pinned);
     await runVerificationCheck(checkout, deadlines.checks, {
       ...env, OMP_UPDATER_EXECUTABLE: pinned.executable, OMP_UPDATER_HOST_VERSION: release.hostVersion,
-    }, "local");
+    }, "local", { tree: treeHash, dependencies, native: pinned.executableSha256 });
     cleanTree(checkout, commitSha, env, true);
   }
+  const hosts: { version: string; host: NativeHost }[] = [];
   for (const { version } of manifest.versions) {
     const host = version === release.hostVersion ? pinned : await prepareHost(scratch, version);
-    await verifyHost(scratch, version, host);
-    const home = join(scratch, version, "installed");
-    await mkdir(home, { mode: 0o700 });
-    const proof = await runInstalledSmoke({ executable: host.executable, pluginPath: plugin.directory, isolatedCwd: home,
-      ownedProfile: `omp-settings-ru-proof-local-${version.replaceAll(".", "-")}`, mode: "pre-activation" });
-    if (proof.passed !== true || proof.installedPanel !== true || proof.hostVersion !== version || proof.platform !== process.platform ||
-        proof.contentHash !== binding.contentHash || proof.executableSha256 !== host.executableSha256 || proof.isolation?.homeIsolated !== true ||
-        proof.isolation.ambientCredentialInherited !== false || proof.isolation.providerRoundTrip !== false || !Array.isArray(proof.observations) ||
-        ["ru-panel", "en-panel", "ru-reapplied", "fresh-english-no-extensions"].some(kind => !proof.observations.some(item => item.kind === kind && item.output))) {
-      throw new Error("installed-panel-proof-invalid");
-    }
+    hosts.push({ version, host });
+  }
+  await runHostChecks(hosts, async ({ version, host }) => {
+    await installed(scratch, version, host, plugin.directory, binding.contentHash);
     cleanTree(checkout, commitSha, env, true);
+  }, async ({ version, host }) => {
     await distribution(checkout, scratch, version, host, binding.contentHash);
     cleanTree(checkout, commitSha, env, true);
-  }
+  });
+  progress("release-hosts-verified");
   return { release, ...pinned, contentHash: binding.contentHash };
 }
 
@@ -262,12 +356,21 @@ export async function checkLocalRelease(checkout: string, staging: string, scrat
   // The controller snapshot deliberately lacks node_modules. Execute the worker from the accepted
   // clone: runInstalledSmoke resolves its PTY driver (and hence pi-natives) relative to that module.
   const worker = join(root, "scripts/local-release-check.ts");
+  if (!(await lstat(worker)).isFile() || relative(worker, await realpath(worker))) throw new Error("local-release-worker-invalid");
+  const bindings: Record<string, string> = {};
+  for (const key of workerKeys) {
+    const value = process.env[key];
+    if (!value) continue;
+    if (key === "OMP_LOCAL_ACCEPTED_SHA" && !sha.test(value)) continue;
+    if (key === "OMP_LOCAL_INSTALLATION_ID" && !/^[a-f0-9]{32}$/.test(value)) continue;
+    bindings[key] = value;
+  }
   const child = Bun.spawn([process.execPath, "--no-install", "--no-env-file", worker, "--isolated", assets, commitSha, alreadyVerified ? "verified" : "check"], {
     // Bun otherwise populates HOME/.bun while loading imports, before the worker can verify that work is empty.
-    cwd: work, env: { ...env, OMP_LOCAL_GITLEAKS: scanner, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
+    cwd: work, env: { ...env, ...bindings, ...cacheWorkerEnv(), OMP_LOCAL_GITLEAKS: scanner, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" },
     stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: deadlines.release,
   });
-  const [code, output] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+  const [code, output] = await workerOutput(child);
   if (code !== 0 || child.signalCode) {
     throw new Error(workerRefusal(output.trim()));
   }
@@ -291,6 +394,7 @@ async function verifyCatalog(release: LocalReleaseAssets, path: string): Promise
 }
 
 export async function checkPublishedSource(checkout: string, checked: CheckedLocalRelease, scratch: string): Promise<void> {
+  progress("release-post-push-check");
   const { release } = checked;
   const { root, assets, work } = await directories(checkout, release.directory, scratch, false);
   const env = isolatedEnvironment(work);
@@ -300,20 +404,35 @@ export async function checkPublishedSource(checkout: string, checked: CheckedLoc
   await distribution(root, work, release.hostVersion, checked, checked.contentHash, { path: catalog, release });
   await verifyCatalog(release, catalog);
   cleanTree(root, release.commitSha, env, true);
+  progress("release-post-push-verified");
 }
 
 if (import.meta.main) {
-  const [mode, staging, commit, suite] = process.argv.slice(2);
-  if (mode !== "--isolated" || !staging || !commit || !process.env.OMP_LOCAL_GITLEAKS || (suite !== "verified" && suite !== "check")) {
-    throw new Error("local-release-worker-only");
-  }
+  const [mode, ...args] = process.argv.slice(2);
   try {
-    const { root, assets, work } = await directories(dirname(import.meta.dir), staging, process.cwd(), true);
-    if (process.env.HOME !== work || process.env.USERPROFILE !== work || process.env.TEMP !== work) throw new Error("local-release-worker-not-isolated");
-    const scanner = process.env.OMP_LOCAL_GITLEAKS;
-    delete process.env.OMP_LOCAL_GITLEAKS;
-    const result = await verify(root, assets, work, commit, scanner, suite === "verified");
-    console.log(JSON.stringify(result));
+    if (mode === "--installed") {
+      const [version, executableSha256] = args;
+      if (args.length !== 2 || !version || !executableSha256 || !/^[a-f0-9]{64}$/.test(executableSha256)) throw new Error("local-release-worker-only");
+      const home = process.cwd(), scratch = dirname(dirname(home));
+      if (process.env.HOME !== home || process.env.USERPROFILE !== home || process.env.TEMP !== home || process.env.TMP !== home ||
+          join(scratch, version, "installed") !== home) throw new Error("local-release-worker-not-isolated");
+      const host = { executable: join(scratch, version, executableName), executableSha256 };
+      await verifyHost(scratch, version, host);
+      const proof = await runInstalledSmoke({ executable: host.executable, pluginPath: join(home, "package"), isolatedCwd: home,
+        ownedProfile: `omp-settings-ru-proof-local-${version.replaceAll(".", "-")}`, mode: "pre-activation" });
+      console.log(JSON.stringify(proof));
+    } else {
+      const [staging, commit, suite] = args;
+      if (mode !== "--isolated" || args.length !== 3 || !staging || !commit || !process.env.OMP_LOCAL_GITLEAKS || (suite !== "verified" && suite !== "check")) {
+        throw new Error("local-release-worker-only");
+      }
+      const { root, assets, work } = await directories(dirname(import.meta.dir), staging, process.cwd(), true);
+      if (process.env.HOME !== work || process.env.USERPROFILE !== work || process.env.TEMP !== work) throw new Error("local-release-worker-not-isolated");
+      const scanner = process.env.OMP_LOCAL_GITLEAKS;
+      delete process.env.OMP_LOCAL_GITLEAKS;
+      const result = await verify(root, assets, work, commit, scanner, suite === "verified");
+      console.log(JSON.stringify(result));
+    }
   } catch (error) {
     console.log(workerRefusal(error instanceof Error ? error.message : ""));
     process.exitCode = 1;

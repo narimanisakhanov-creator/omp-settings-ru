@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { cp, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises";
 import { GIT_NULL_CONFIG } from "../scripts/maintenance/policy";
 import { join } from "node:path";
-import { checkLocalRelease, checkPublishedSource, requireLocalGitleaks, type CheckedLocalRelease } from "../scripts/local-release-check";
+import { setImmediate } from "node:timers/promises";
+import { checkLocalRelease, checkPublishedSource, requireLocalGitleaks, runHostChecks, type CheckedLocalRelease } from "../scripts/local-release-check";
 import { buildMarketplaceCatalog } from "../scripts/marketplace-catalog";
 import { withOwnedTemp } from "../scripts/owned-temp";
 
@@ -154,6 +155,99 @@ for (const [sent, received] of [
   await withScanner(async () => {
     await expect(checkLocalRelease(checkout, staging, scratch, sha, false)).rejects.toMatchObject({ message: received });
   });
+}), 15_000);
+
+test("the trusted gate receives only its cache binding and timing paths; catalog smoke inherits none", () => withOwnedTemp("local-gate-", async root => {
+  root = await realpath(root);
+  const { checkout, staging, scratch } = await fixture(root);
+  const overrides = {
+    OMP_LOCAL_CACHE_DIR: join(root, "cache"), OMP_LOCAL_PROGRESS_DIR: join(root, "progress"),
+    OMP_LOCAL_ACCEPTED_SHA: "a".repeat(40), OMP_LOCAL_INSTALLATION_ID: "b".repeat(32), OMP_LOCAL_PRIVATE: "private",
+  };
+  await mkdir(overrides.OMP_LOCAL_CACHE_DIR);
+  await mkdir(overrides.OMP_LOCAL_PROGRESS_DIR);
+  const { OMP_LOCAL_PRIVATE, ...forwarded } = overrides;
+  await writeFile(join(checkout, "scripts/local-release-check.ts"), `
+    const expected = ${JSON.stringify(forwarded)};
+    if (!process.env.OMP_LOCAL_PRIVATE && Object.entries(expected).every(([key, value]) => process.env[key] === value)) {
+      console.log("trusted-worker-isolated");
+    }
+    process.exitCode = 1;`);
+  git(checkout, "add", "scripts/local-release-check.ts");
+  git(checkout, "commit", "-qm", "trusted worker");
+  const sha = git(checkout, "rev-parse", "HEAD");
+  const prior = Object.keys(overrides).map(key => [key, process.env[key]] as const);
+  try {
+    Object.assign(process.env, overrides);
+    await withScanner(async () => {
+      await expect(checkLocalRelease(checkout, staging, scratch, sha, false)).rejects.toThrow("trusted-worker-isolated");
+    });
+    await mkdir(join(root, "published"));
+    const published = await fixture(join(root, "published"));
+    await checkPublishedSource(published.checkout, await published.checked(), published.scratch);
+    const timeline = await readFile(join(overrides.OMP_LOCAL_PROGRESS_DIR, "timings.jsonl"), "utf8");
+    expect(timeline.trim().split("\n").map(line => JSON.parse(line).stage)).toEqual(["release-post-push-check", "release-post-push-verified"]);
+  } finally {
+    for (const [key, value] of prior) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}), 15_000);
+
+for (const [cpus, gib, parallelism] of [[2, 16, 1], [16, 1, 1], [16, 16, 2]] as const) {
+  test(`host checks respect ${cpus} CPUs and ${gib} GiB available without skipping either proof`, async () => {
+    const events: string[] = [];
+    let active = 0, peak = 0;
+    async function record(step: string, version: string) {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      events.push(`${version}:${step}`);
+      active--;
+    }
+    await runHostChecks(["first", "second", "pinned"], version => record("installed", version), version => record("source", version), cpus, gib * 1024 ** 3);
+    expect(peak).toBe(parallelism);
+    expect(events).toEqual(parallelism === 1 ? [
+      "first:installed", "first:source", "second:installed", "second:source", "pinned:installed", "pinned:source",
+    ] : [
+      "first:installed", "second:installed", "first:source", "second:source", "pinned:installed", "pinned:source",
+    ]);
+  });
+}
+
+test("a failed pair drains both checks, reports one shared stage and never starts another proof", () => withOwnedTemp("local-gate-", async root => {
+  const seen: string[] = [];
+  const prior = process.env.OMP_LOCAL_PROGRESS_DIR;
+  try {
+    process.env.OMP_LOCAL_PROGRESS_DIR = await realpath(root);
+    const run = runHostChecks(["first", "second", "pinned"], async host => {
+      if (host === "second") await setImmediate();
+      seen.push(host);
+      throw new Error(`installed-${host}-failed`);
+    }, async host => { seen.push(`source-${host}`); }, 16, 16 * 1024 ** 3);
+    const failure: unknown = await run.catch(error => error);
+    expect(failure).toBeInstanceOf(AggregateError);
+    if (failure instanceof AggregateError) expect(failure.errors.map(error => error.message)).toEqual(["installed-first-failed", "installed-second-failed"]);
+    expect(seen).toEqual(["first", "second"]);
+    const progress = JSON.parse(await readFile(join(root, "timings.jsonl"), "utf8"));
+    expect(progress).toMatchObject({ stage: "release-host-installed", reason: "parallel-pair" });
+  } finally {
+    if (prior === undefined) delete process.env.OMP_LOCAL_PROGRESS_DIR;
+    else process.env.OMP_LOCAL_PROGRESS_DIR = prior;
+  }
+}));
+
+test("the installed profile worker refuses replaced host bytes before loading the package", () => withOwnedTemp("local-gate-", async root => {
+  const home = join(await realpath(root), hostVersion, "installed");
+  await mkdir(home, { recursive: true });
+  await writeFile(join(home, "..", process.platform === "win32" ? "omp.exe" : "omp"), "replaced host");
+  const child = Bun.spawnSync([process.execPath, "--no-install", "--no-env-file", join(import.meta.dir, "../scripts/local-release-check.ts"),
+    "--installed", hostVersion, digest("verified host")], {
+    cwd: home, stdout: "pipe", stderr: "ignore", timeout: 10_000,
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, USERPROFILE: home, TEMP: home, TMP: home, TMPDIR: home },
+  });
+  expect(child.exitCode).toBe(1);
+  expect(child.stdout.toString().trim()).toBe("fixed-host-integrity-failed");
 }), 15_000);
 
 test("a cold release worker reaches the pinned Bun check without populating its fresh HOME", () => withOwnedTemp("local-gate-", async root => {

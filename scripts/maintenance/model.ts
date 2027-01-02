@@ -56,9 +56,15 @@ export class ModelRequestError extends Error {
   }
 }
 
+export interface ModelReservation {
+  begin(): void;
+  reject(): void;
+}
+
 interface RequestOptions {
   readonly config: Readonly<Record<string, string | undefined>>;
   readonly beforeAttempt: () => Promise<void>;
+  readonly reservation?: ModelReservation;
 }
 
 function configuration(name: ModelConfigName, config: RequestOptions["config"]): string {
@@ -127,14 +133,19 @@ export async function requestModelJSON(messages: readonly ModelMessage[], option
     const started = Date.now();
     diagnostic("model-attempt", { result: "start", attempt: attempt + 1 });
     try {
-      const result = await requestModelJSONOnce(messages, options?.config ?? process.env);
+      const result = await requestModelJSONOnce(messages, options?.config ?? process.env, options?.reservation);
       diagnostic("model-attempt", { result: "success", attempt: attempt + 1, elapsedMs: Date.now() - started });
       return result;
     } catch (error) {
       // A lost local response does not prove that the provider never billed the request.
-      if (options && error instanceof ModelRequestError && (error.code === "model-timeout" || error.code === "model-request-failed")) {
+      if (options && error instanceof ModelRequestError && (error.code === "model-timeout" || error.code === "model-request-failed" ||
+          (error.code === "model-http" && (error.status === 408 || (error.status ?? 0) >= 500)))) {
         throw new ModelRequestError("model-result-unconfirmed");
       }
+      // A definite rejection closes only this attempt, before backoff or a new
+      // freshness/pause guard. Ambiguous results retain the durable reservation.
+      if (error instanceof ModelRequestError && error.code === "model-http" && error.status !== undefined &&
+          error.status >= 400 && error.status < 500 && error.status !== 408) options?.reservation?.reject();
       const retry = error instanceof ModelRequestError && attempt < 2 && retryableModelFailure(error);
       diagnostic("model-attempt", { result: "failure", attempt: attempt + 1, elapsedMs: Date.now() - started, code: error instanceof ModelRequestError ? error.code : "unclassified", status: error instanceof ModelRequestError ? error.status : undefined, retry });
       if (!retry) throw error;
@@ -148,7 +159,7 @@ function retryableModelFailure(error: ModelRequestError): boolean {
   return error.code === "model-http" && (error.status === 404 || error.status === 429 || (error.status ?? 0) >= 500);
 }
 
-async function requestModelJSONOnce(messages: readonly ModelMessage[], config: RequestOptions["config"]): Promise<ModelJSONResponse> {
+async function requestModelJSONOnce(messages: readonly ModelMessage[], config: RequestOptions["config"], reservation?: ModelReservation): Promise<ModelJSONResponse> {
   const apiKey = configuration("MAINTENANCE_API_KEY", config);
   const model = configuration("MAINTENANCE_MODEL", config);
   const url = endpoint(configuration("MAINTENANCE_BASE_URL", config));
@@ -156,6 +167,8 @@ async function requestModelJSONOnce(messages: readonly ModelMessage[], config: R
     !message || (message.role !== "system" && message.role !== "user") || typeof message.content !== "string")) {
     throw new ModelRequestError("model-messages-invalid");
   }
+  const body = JSON.stringify({ model, messages, stream: false });
+  reservation?.begin();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_DEADLINE_MS);
   try {
@@ -166,7 +179,7 @@ async function requestModelJSONOnce(messages: readonly ModelMessage[], config: R
         redirect: "manual",
         signal: controller.signal,
         headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-        body: JSON.stringify({ model, messages, stream: false }),
+        body,
       });
     } catch {
       if (controller.signal.aborted) throw new ModelRequestError("model-timeout");

@@ -75,6 +75,25 @@ describe("strict model JSON client", () => {
     } finally { instance.stop(); }
   });
 
+  test("an explicit 404 releases its reservation before the retry guard and never books the refused retry", async () => {
+    const effects: string[] = [];
+    const { instance, url } = await server(() => {
+      effects.push("send");
+      return new Response(null, {status: 404});
+    });
+    try {
+      const config = { MAINTENANCE_API_KEY: "local-only", MAINTENANCE_MODEL: "local-model", MAINTENANCE_BASE_URL: url };
+      await expect(requestModelJSON(messages, {
+        config, beforeAttempt: async () => {
+          effects.push("guard");
+          if (effects.includes("send")) throw new Error("candidate-source-drift");
+        },
+        reservation: {begin: () => effects.push("reserve"), reject: () => effects.push("clear")},
+      })).rejects.toThrow("candidate-source-drift");
+      expect(effects).toEqual(["guard", "reserve", "send", "clear", "guard"]);
+    } finally { instance.stop(); }
+  });
+
   test("a dropped local response does not authorize another paid request", async () => {
     const network = spyOn(globalThis, "fetch").mockRejectedValue(new Error("lost response"));
     try {

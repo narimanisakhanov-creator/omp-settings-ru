@@ -1,14 +1,18 @@
 import { createHash, randomUUID } from "node:crypto";
-import { tmpdir } from "node:os";
+import { lstatSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { availableParallelism, freemem, tmpdir } from "node:os";
 import { join } from "node:path";
 import { CATALOG_PATH, parseCatalogJSON, readCatalogJSON, translationFieldsHash } from "./catalog";
 import type { LocalePack, SourcePlatform } from "../../src/translations/types";
 import type { BaselineSnapshot } from "../../src/report";
 import { snapshotValue } from "./snapshots";
 import { approvedDelta, dispose, exportHostSnapshot, hostAliasOf, lockVerdict, prepareToolRoot, type ApprovedDelta } from "./measurement-environment";
-import { SUPPORTED_HOSTS, SNAPSHOT_PLATFORMS, evidenceHosts, supportWindow, validateSupportedHostsManifest, snapshotPath, type SupportedHostsManifest } from "./paths";
-import { asRecord } from "./json";
-import { compareVersions } from "./policy";
+import { SUPPORTED_HOSTS, SUPPORT_WINDOW_SIZE, supportWindow, validateSupportedHostsManifest, snapshotPath, type SupportedHostsManifest } from "./paths";
+import { asRecord, parseStrictJSON } from "./json";
+import { compareVersions, secretFreeEnvironment } from "./policy";
+import { readCommittedTree, readWorktreeHistory } from "./history";
+import { progress } from "./local-progress";
 
 import type { ControllerPolicy } from "./contracts";
 /** Candidate catalog bytes are strict JSON data; executable code always comes from the accepted base. */
@@ -112,7 +116,9 @@ const MARKER = /\{[A-Za-z0-9_]+\}|\{\{[^{}]+\}\}|%\d*\$?[sdif]|<[a-z][A-Za-z0-9_
 
 /** Маркеры подстановки, которые обязаны выжить в переводе. */
 export function markers(text: string): readonly string[] {
-  return [...new Set(text.match(MARKER) ?? [])].sort();
+  const matches = text.match(MARKER);
+  if (!matches) return [];
+  return matches.length === 1 ? matches : [...new Set(matches)].sort();
 }
 
 export function missingMarkers(source: string, translation: string): readonly string[] {
@@ -138,13 +144,14 @@ export function catalogEntries(pack: LocalePack): readonly CatalogEntry[] {
 
 const CATALOG_FILES = ["ru-catalog.json", "variant-review.json"] as const;
 const CATALOG_DIR = "src/translations/";
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 /**
  * Области, изменение которых отменяет силу измерения: покрытие и дрейф считают скрипты репозитория, и
  * кандидат, переписавший измерительный код (или его вспомогательные модули), мог бы доказать что угодно.
  * Единственное исключение — данные каталога перевода: они и есть предмет сопровождения.
  */
-const MEASUREMENT_ROOTS = ["scripts/", "src/"] as const;
+const MEASUREMENT_ROOTS = ["scripts", "src"] as const;
 /**
  * Конфигурация разрешения модулей: `tsconfig.json` меняет, какой код реально подхватывается (path aliases),
  * поэтому он часть измерительного кода и обязан совпадать с базой. `package.json` и `bun.lock` здесь
@@ -168,12 +175,21 @@ const MEASUREMENT_SCENARIOS: readonly string[] = [
 function isMeasurementPath(path: string): boolean {
   if ((MEASUREMENT_CONFIG as readonly string[]).includes(path)) return true;
   if (MEASUREMENT_SCENARIOS.includes(path)) return true;
-  return MEASUREMENT_ROOTS.some(root => path.startsWith(root)) && !MEASUREMENT_EXEMPT.includes(path);
+  return MEASUREMENT_ROOTS.some(root => path === root || path.startsWith(`${root}/`)) && !MEASUREMENT_EXEMPT.includes(path);
 }
 
-function gitBytes(worktree: string, args: readonly string[]): { stdout: Uint8Array; code: number; stderr: string } {
-  const child = Bun.spawnSync(["git", ...args], { cwd: worktree, stdout: "pipe", stderr: "pipe" });
-  return { stdout: child.stdout, code: child.exitCode, stderr: child.stderr.toString() };
+function gitBytes(worktree: string, args: readonly string[]) {
+  return Bun.spawnSync(["git", "--no-replace-objects", ...args], {
+    cwd: worktree, env: secretFreeEnvironment(), stdout: "pipe", stderr: "pipe",
+  });
+}
+
+/** Resolve a caller's HEAD once, never between the tree listing and the read of its objects. */
+function baseCommit(worktree: string, revision: string): string {
+  if (revision !== "HEAD") return revision;
+  const head = gitBytes(worktree, ["rev-parse", "--verify", "HEAD^{commit}"]);
+  if (head.exitCode !== 0) throw new Error("measurement-baseline-unavailable");
+  return head.stdout.toString().trim();
 }
 
 /**
@@ -184,36 +200,31 @@ function gitBytes(worktree: string, args: readonly string[]): { stdout: Uint8Arr
  * код не тронут, и его результату можно верить.
  */
 export async function measurementChanges(worktree: string, baseSha: string): Promise<readonly string[]> {
+  return (await inspectMeasurement(worktree, baseCommit(worktree, baseSha), [])).changed;
+}
+
+async function inspectMeasurement(worktree: string, baseSha: string, inputs: readonly string[]) {
   const pathspec = [...MEASUREMENT_ROOTS, ...MEASUREMENT_CONFIG, ...MEASUREMENT_SCENARIOS];
-  const listed = gitBytes(worktree, ["ls-tree", "-r", "-z", "--name-only", baseSha, "--", ...pathspec]);
-  if (listed.code !== 0) throw new Error("measurement-baseline-unavailable");
-  const basePaths = new Set(
-    new TextDecoder().decode(listed.stdout).split("\0").filter(path => path && isMeasurementPath(path)),
-  );
+  let accepted: ReadonlyMap<string, Buffer>;
+  try { accepted = readCommittedTree(worktree, baseSha, [...pathspec, ...inputs]); }
+  catch { throw new Error("measurement-baseline-unavailable"); }
   const working = gitBytes(worktree, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...pathspec]);
-  if (working.code !== 0) throw new Error("measurement-worktree-unavailable");
-  const workingPaths = new Set(
-    new TextDecoder().decode(working.stdout).split("\0").filter(path => path && isMeasurementPath(path)),
-  );
+  if (working.exitCode !== 0 || working.stdout.length && working.stdout.at(-1) !== 0) throw new Error("measurement-worktree-unavailable");
+  const names = utf8.decode(working.stdout).split("\0");
+  const workingPaths = new Set(names.filter(isMeasurementPath));
   const changed: string[] = [];
-  for (const path of [...new Set([...basePaths, ...workingPaths])].sort()) {
-    if (!workingPaths.has(path) || !basePaths.has(path)) {
+  for (const [path, bytes] of accepted) {
+    if (!isMeasurementPath(path)) continue;
+    if (!workingPaths.delete(path)) {
       changed.push(path);
       continue;
     }
-    const blob = gitBytes(worktree, ["show", `${baseSha}:${path}`]);
-    if (blob.code !== 0) throw new Error(`measurement-blob-unavailable:${path}`);
-    const file = Bun.file(`${worktree}/${path}`);
-    if (!await file.exists()) {
-      changed.push(path);
-      continue;
-    }
-    const current = new Uint8Array(await file.arrayBuffer());
-    if (current.length !== blob.stdout.length || current.some((byte, index) => byte !== blob.stdout[index])) {
-      changed.push(path);
-    }
+    const file = join(worktree, path);
+    const stat = lstatSync(file, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.size !== bytes.length || !bytes.equals(await Bun.file(file).bytes())) changed.push(path);
   }
-  return changed;
+  for (const path of workingPaths) changed.push(path);
+  return { accepted, changed: changed.sort() };
 }
 
 
@@ -239,16 +250,14 @@ interface ValidatedSupportTransition {
 }
 
 /** Freeze every preexisting row and snapshot before installing any candidate dependency. */
-async function validatedSupportTransition(worktree: string, baseSha: string, candidateVersion: string): Promise<ValidatedSupportTransition> {
-  const blob = gitBytes(worktree, ["show", `${baseSha}:${SUPPORTED_HOSTS}`]);
-  if (blob.code !== 0) throw new Error("supported-hosts-baseline-unavailable");
-  const base = validateSupportedHostsManifest(JSON.parse(new TextDecoder().decode(blob.stdout)));
+async function validatedSupportTransition(
+  worktree: string, baseSha: string, candidateVersion: string, base: SupportedHostsManifest, previous?: ValidatedSupportTransition,
+): Promise<ValidatedSupportTransition> {
   const after = validateSupportedHostsManifest(await Bun.file(join(worktree, SUPPORTED_HOSTS)).json());
   const {versions: _beforeActive, historical: _beforeHistory, ...baseFields} = base;
   const {versions: _afterActive, historical: _afterHistory, ...afterFields} = after;
   if (canonicalJSON(baseFields) !== canonicalJSON(afterFields)) throw new Error("supported-fields-changed");
-  const oldRows = evidenceHosts(base);
-  if (oldRows.some(row => row.version === candidateVersion)) throw new Error(`supported-candidate-already-present:${candidateVersion}`);
+  if (base.versions.some(row => row.version === candidateVersion) || base.historical?.some(row => row.version === candidateVersion)) throw new Error(`supported-candidate-already-present:${candidateVersion}`);
   if (base.versions.some(row => compareVersions(row.version, candidateVersion) >= 0)) throw new Error("supported-candidate-not-newer");
   const active = supportWindow([...base.versions.map(row => row.version), candidateVersion]);
   if (canonicalJSON(after.versions.map(row => row.version)) !== canonicalJSON(active)) throw new Error("supported-active-transition-invalid");
@@ -257,26 +266,7 @@ async function validatedSupportTransition(worktree: string, baseSha: string, can
   for (const row of base.versions.filter(row => active.includes(row.version))) {
     if (canonicalJSON(after.versions.find(next => next.version === row.version)) !== canonicalJSON(row)) throw new Error(`supported-row-changed:${row.version}`);
   }
-  const baseSnapshots: BaselineSnapshot[] = [];
-  for (const row of oldRows) for (const platform of row.platforms) {
-    const path = snapshotPath(row.version,platform);
-    const accepted = gitBytes(worktree,["show",`${baseSha}:${path}`]);
-    const file = Bun.file(join(worktree,path));
-    if (accepted.code !== 0 || !await file.exists()) throw new Error(`historical-snapshot-changed:${row.version}-${platform}`);
-    const bytes = await file.bytes();
-    if (!Buffer.from(accepted.stdout).equals(Buffer.from(bytes)) || createHash("sha256").update(bytes).digest("hex") !== row.baselines?.[platform]) throw new Error(`historical-snapshot-changed:${row.version}-${platform}`);
-    baseSnapshots.push(snapshotValue(JSON.parse(new TextDecoder().decode(bytes)),row.version,platform));
-  }
-  const candidate = after.versions.find(row => row.version === candidateVersion)!;
-  const candidateSnapshots: BaselineSnapshot[] = [];
-  for (const platform of SNAPSHOT_PLATFORMS) {
-    try {
-      const bytes = await Bun.file(join(worktree,snapshotPath(candidateVersion,platform))).bytes();
-      if (createHash("sha256").update(bytes).digest("hex") !== candidate.baselines?.[platform]) throw new Error("baseline-mismatch");
-      candidateSnapshots.push(snapshotValue(JSON.parse(new TextDecoder().decode(bytes)),candidateVersion,platform));
-    } catch { throw new Error(`candidate-snapshot-source-mismatch:${candidateVersion}-${platform}`); }
-  }
-  return {base,after,baseSnapshots,afterSnapshots:[...baseSnapshots,...candidateSnapshots]};
+  return readWorktreeHistory(worktree, baseSha, base, after, { candidateVersion, previous });
 }
 
 /**
@@ -285,21 +275,31 @@ async function validatedSupportTransition(worktree: string, baseSha: string, can
  * сравнение байтов lockfile здесь намеренно не применяется.
  */
 export async function packageChanges(worktree: string, baseSha: string, candidateVersion: string): Promise<readonly string[]> {
-  const blob = gitBytes(worktree, ["show", `${baseSha}:package.json`]);
-  if (blob.code !== 0) throw new Error("package-baseline-unavailable");
-  const file = Bun.file(`${worktree}/package.json`);
-  if (!await file.exists()) throw new Error("package-json-missing");
-  const before = JSON.parse(new TextDecoder().decode(blob.stdout)) as Record<string, unknown>;
-  const after = JSON.parse(await file.text()) as Record<string, unknown>;
-  const baseSupported = gitBytes(worktree, ["show", `${baseSha}:${SUPPORTED_HOSTS}`]);
-  if (baseSupported.code !== 0) return ["supported-hosts-baseline-unavailable"];
-  const manifest = validateSupportedHostsManifest(JSON.parse(new TextDecoder().decode(baseSupported.stdout)));
-  const aliasFailure = acceptedAliasesFailure(before, manifest);
-  if (aliasFailure) return [aliasFailure];
+  const files = readCommittedTree(worktree, baseCommit(worktree, baseSha), ["package.json", SUPPORTED_HOSTS]);
+  const result = await inspectPackage(worktree, files, candidateVersion);
+  return "failure" in result ? [result.failure] : [];
+}
+
+async function inspectPackage(worktree: string, files: ReadonlyMap<string, Buffer>, candidateVersion: string): Promise<{
+  acceptedManifest: string; candidateManifest: Buffer; base: SupportedHostsManifest; delta: ApprovedDelta;
+} | { failure: string }> {
+  const accepted = files.get("package.json");
+  if (!accepted) throw new Error("package-baseline-unavailable");
+  const acceptedManifest = utf8.decode(accepted);
+  const path = join(worktree, "package.json");
+  if (!await Bun.file(path).exists()) throw new Error("package-json-missing");
+  const candidateManifest = await readFile(path);
+  const before = JSON.parse(acceptedManifest) as Record<string, unknown>;
+  const after: unknown = JSON.parse(utf8.decode(candidateManifest));
+  const support = files.get(SUPPORTED_HOSTS);
+  if (!support) return { failure: "supported-hosts-baseline-unavailable" };
+  const base = validateSupportedHostsManifest(JSON.parse(utf8.decode(support)));
+  const aliasFailure = acceptedAliasesFailure(before, base);
+  if (aliasFailure) return { failure: aliasFailure };
   const approved = approvedDelta(before, after, candidateVersion);
-  if ("failure" in approved) return [approved.failure];
-  if (!await Bun.file(`${worktree}/bun.lock`).exists()) return ["bun-lock-missing"];
-  return [];
+  if ("failure" in approved) return { failure: approved.failure };
+  if (!await Bun.file(join(worktree, "bun.lock")).exists()) return { failure: "bun-lock-missing" };
+  return { acceptedManifest, candidateManifest, base, delta: approved.delta };
 }
 
 /**
@@ -324,30 +324,35 @@ export async function readCatalog(worktree: string): Promise<readonly CatalogEnt
 }
 
 export function readCatalogAtCommit(worktree: string, sha: string): readonly CatalogEntry[] {
-  const blob = gitBytes(worktree, ["show", `${sha}:${CATALOG_PATH}`]);
-  if (blob.code !== 0) throw new Error(`catalog-blob-missing:${sha}:ru-catalog.json`);
-  return catalogEntries(parseCatalogJSON(new TextDecoder().decode(blob.stdout)));
+  const blob = readCommittedTree(worktree, baseCommit(worktree, sha), [CATALOG_PATH]).get(CATALOG_PATH);
+  if (!blob) throw new Error(`catalog-blob-missing:${sha}:ru-catalog.json`);
+  return catalogEntries(parseCatalogJSON(utf8.decode(blob)));
 }
 
 /** Every source/platform observation is independently preserved; new observations are additive. */
 export function identitiesOf(entries: readonly CatalogEntry[]): readonly string[] {
-  return entries.flatMap(entry => entry.platforms.flatMap(platform => entry.observedIn.map(version =>
-    `${entry.path}:${entry.sourceHash}:${platform}:${version}`,
-  ))).sort();
+  const identities: string[] = [];
+  for (const entry of entries) for (const platform of entry.platforms) {
+    const prefix = `${entry.path}:${entry.sourceHash}:${platform}:`;
+    for (const version of entry.observedIn) identities.push(prefix + version);
+  }
+  return identities.sort();
 }
 
 /** Historical Russian bytes are protected separately from source provenance. */
 export function translationIdentitiesOf(entries: readonly CatalogEntry[]): readonly string[] {
-  return entries.flatMap(entry => entry.platforms.map(platform =>
-    `${entry.path}:${entry.sourceHash}:${platform}:${entry.translationHash}`,
-  )).sort();
+  const identities: string[] = [];
+  for (const entry of entries) for (const platform of entry.platforms) {
+    identities.push(`${entry.path}:${entry.sourceHash}:${platform}:${entry.translationHash}`);
+  }
+  return identities.sort();
 }
 
 /** Every display field is paired with source metadata of the exact source identity. */
 export function markerPairsOf(entries: readonly CatalogEntry[], snapshots: readonly BaselineSnapshot[]): SemanticEvidence["markerPairs"] {
   const pairs: { path: string; sourceHash: string; translationHash: string; field: string; source: string; ru: string }[] = [];
   for (const entry of entries) {
-    const source = snapshots.map(snapshot => snapshot.settings[entry.path]).find(source => source?.sourceHash === entry.sourceHash);
+    const source = snapshots.find(snapshot => snapshot.settings[entry.path]?.sourceHash === entry.sourceHash)?.settings[entry.path];
     if (!source) throw new Error(`catalog-source-missing:${entry.path}:${entry.sourceHash}`);
     const add = (field: string, english: unknown, russian: unknown) => {
       if (typeof english === "string" && typeof russian === "string") pairs.push({ path: entry.path, sourceHash: entry.sourceHash, translationHash: entry.translationHash, field, source: english, ru: russian });
@@ -357,12 +362,13 @@ export function markerPairsOf(entries: readonly CatalogEntry[], snapshots: reado
     if (entry.descriptionSource !== undefined && entry.descriptionSource !== source.description) throw new Error(`catalog-description-source-mismatch:${entry.path}`);
     add("description", source.description, entry.description);
     add("warning", source.warning, entry.warning);
+    const sourceOptionKeys = entry.options && new Set<string>();
     if (Array.isArray(source.options)) for (const option of source.options) {
+      sourceOptionKeys?.add(option.value);
       add(`options.${option.value}.label`, option.label, entry.options?.[option.value]?.label);
       add(`options.${option.value}.description`, option.description, entry.options?.[option.value]?.description);
     }
-    const sourceOptionKeys = Array.isArray(source.options) ? source.options.map(option => option.value) : [];
-    if (Object.keys(entry.options ?? {}).some(value => !sourceOptionKeys.includes(value))) throw new Error(`catalog-option-source-mismatch:${entry.path}`);
+    if (entry.options && Object.keys(entry.options).some(value => !sourceOptionKeys!.has(value))) throw new Error(`catalog-option-source-mismatch:${entry.path}`);
   }
   return pairs;
 }
@@ -389,7 +395,7 @@ export function validateSemantic(
     coverageKeys.add(key);
   }
   for (const version of expected) {
-    for (const platform of ["win32", "linux", "darwin"] as const) {
+    for (const platform of MATRIX_PLATFORMS) {
       if (!coverageKeys.has(`${version}:${platform}`)) return { ok: false, reason: `coverage-missing:${version}-${platform}` };
     }
   }
@@ -409,7 +415,7 @@ export function validateSemantic(
   }
   if (evidence.drift.length !== evidence.coverage.length) return { ok: false, reason: "drift-incomplete" };
   for (const version of expected) {
-    for (const platform of ["win32", "linux", "darwin"] as const) {
+    for (const platform of MATRIX_PLATFORMS) {
       if (!driftKeys.has(`${version}:${platform}`)) return { ok: false, reason: `drift-missing:${version}-${platform}` };
     }
   }
@@ -440,27 +446,23 @@ export function validateSemantic(
 
   // Review rows cover the semantic delta exactly: path/sourceHash, display hash, and observed platforms.
   // A changed JSON file does not invalidate unchanged identities.
-  const byPath = new Map<string, Set<string>>();
-  for (const identity of evidence.identities) {
-    const index = identity.indexOf(":");
-    const path = identity.slice(0, index);
-    const sourceHash = identity.slice(index + 1, identity.indexOf(":", index + 1));
-    const set = byPath.get(path) ?? new Set<string>();
-    set.add(sourceHash);
-    byPath.set(path, set);
-  }
   const key = (path: string, sourceHash: string): string => `${path}:${sourceHash}`;
   if (semanticReviewDisabled) {
     if (evidence.reviewRows.length > 0) return { ok: false, reason: "review-rows-unexpected" };
   } else if (!evidence.reviewRequired && evidence.changedCatalogVariants.length === 0) {
     if (evidence.reviewRows.length > 0) return { ok: false, reason: "review-rows-unexpected" };
   } else {
+    const byVariant = new Map<string, Map<string, ReviewRow | null>>();
+    for (const row of evidence.reviewRows) {
+      let rows = byVariant.get(row.path);
+      if (!rows) byVariant.set(row.path, rows = new Map());
+      rows.set(row.sourceHash, rows.has(row.sourceHash) ? null : row);
+    }
     for (const variant of evidence.changedCatalogVariants) {
       const keyed = key(variant.path, variant.sourceHash);
-      const rows = evidence.reviewRows.filter(row => row.path === variant.path && row.sourceHash === variant.sourceHash);
-      if (rows.length === 0) return { ok: false, reason: `review-row-missing:${keyed}` };
-      if (rows.length > 1) return { ok: false, reason: `review-row-duplicate:${keyed}` };
-      const row = rows[0]!;
+      const row = byVariant.get(variant.path)?.get(variant.sourceHash);
+      if (row === undefined) return { ok: false, reason: `review-row-missing:${keyed}` };
+      if (row === null) return { ok: false, reason: `review-row-duplicate:${keyed}` };
       if (row.review !== "independently-confirmed" || typeof row.comparison !== "string" || !row.comparison.trim() || typeof row.reviewTask !== "string" || !/^\d+:\d+$/.test(row.reviewTask) || typeof row.evidence !== "string" || !/^[a-f0-9]{64}$/.test(row.evidence)) {
         return { ok: false, reason: `review-proof-invalid:${keyed}` };
       }
@@ -474,6 +476,16 @@ export function validateSemantic(
     const expectedSet = new Set(evidence.changedCatalogVariants.map(variant => key(variant.path, variant.sourceHash)));
     const unexpected = evidence.reviewRows.find(row => !expectedSet.has(key(row.path, row.sourceHash)));
     if (unexpected) return { ok: false, reason: `review-row-unknown:${key(unexpected.path, unexpected.sourceHash)}` };
+    const byPath = new Map<string, Set<string>>();
+    if (evidence.reviewRows.length) for (const identity of evidence.identities) {
+      const index = identity.indexOf(":");
+      const path = identity.slice(0, index);
+      if (!byVariant.has(path)) continue;
+      const sourceHash = identity.slice(index + 1, identity.indexOf(":", index + 1));
+      let set = byPath.get(path);
+      if (!set) byPath.set(path, set = new Set<string>());
+      set.add(sourceHash);
+    }
     for (const row of evidence.reviewRows) {
       if (row.reviewedAtVersion !== evidence.candidateVersion) return { ok: false, reason: `review-stale-version:${row.path}` };
       const actual = byPath.get(row.path);
@@ -508,37 +520,91 @@ export function validateSemantic(
   return { ok: true };
 }
 
-/** Покрытие и дрейф — из реальных скриптов репозитория; отказ скрипта тоже отказ сбора. */
+// Keep the evidence's original ordering, even when the manifest lists darwin before linux.
+const MATRIX_PLATFORMS = ["win32", "linux", "darwin"] as const;
+
+function pathList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(path => typeof path === "string");
+}
+
+/** Each CLI owns its own process. Foreign branches also run in a fresh registry worker per pair. */
+async function measureColumn(
+  worktree: string, versions: readonly string[], platform: string, deadlineMs: number,
+  kind: "coverage" | "drift", coverage: CoveragePair[], drift: DriftPair[],
+): Promise<string | undefined> {
+  const script = kind === "coverage" ? "scripts/check-coverage.ts" : "scripts/diff-upstream.ts";
+  const selection = versions.length > 1 ? [platform] : [versions[0]!, platform];
+  const child = Bun.spawn([process.execPath, "--no-env-file", "--no-install", script, ...selection], {
+    cwd: worktree, env: secretFreeEnvironment(), stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: deadlineMs,
+  });
+  const [code, output] = await Promise.allSettled([child.exited, new Response(child.stdout).text()]);
+  const failed = `${kind}-run-failed:${versions[0]}-${platform}`;
+  if (code.status !== "fulfilled" || output.status !== "fulfilled") return failed;
+  let result: Record<string, unknown> | undefined;
+  try { result = asRecord(parseStrictJSON(output.value)); }
+  catch { return failed; }
+  if (!result || !Array.isArray(result.pairs) || result.pairs.length !== versions.length) return failed;
+  const expectedEvidence = platform === process.platform ? "native-package-registry" : "source-derived";
+  for (const [index, version] of versions.entries()) {
+    const pair = asRecord(result.pairs[index]);
+    const failure = `${kind}-run-failed:${version}-${platform}`;
+    if (!pair || pair.hostVersion !== version || pair.platform !== platform || pair.evidence !== expectedEvidence || pair.installedPanel !== false || pair.ok !== true) return failure;
+    if (kind === "coverage") {
+      const report = asRecord(pair.report);
+      if (result.locale !== "ru" || !report || typeof report.totalUiSettings !== "number" || !Number.isSafeInteger(report.totalUiSettings) || report.totalUiSettings <= 0
+        || typeof report.completeSettings !== "number" || report.completeSettings !== report.totalUiSettings || report.translatedSettings !== report.completeSettings || report.partialSettings !== 0
+        || !pathList(report.stalePaths) || ![report.partialPaths, report.untranslatedPaths, report.sourceHashMismatches, report.optionMismatches].every(value => Array.isArray(value) && !value.length)) return failure;
+      coverage.push({ version, platform, complete: report.completeSettings, total: report.totalUiSettings });
+    } else {
+      if (pair.baseline !== snapshotPath(version, platform) || !pathList(pair.addedPaths) || !pathList(pair.removedPaths) || !pathList(pair.changedPaths)
+        || pair.addedPaths.length || pair.removedPaths.length || pair.changedPaths.length) return failure;
+      drift.push({ version, platform, added: pair.addedPaths.length, removed: pair.removedPaths.length, changed: pair.changedPaths.length });
+    }
+  }
+  if (code.value !== 0 || result.ok !== true) return failed;
+}
+
+/** Batch only the complete foreign window. Never import two native host versions into the same process. */
 export async function collectCoverageAndDrift(
-  worktree: string, versions: readonly string[],
+  worktree: string, versions: readonly string[], deadlineMs = 120_000,
 ): Promise<{ coverage: readonly CoveragePair[]; drift: readonly DriftPair[] } | { readonly failure: string }> {
   const coverage: CoveragePair[] = [];
   const drift: DriftPair[] = [];
-  for (const version of versions) {
-    for (const platform of ["win32", "linux", "darwin"] as const) {
-      const coverageRun = Bun.spawnSync(["bun", "scripts/check-coverage.ts", version, platform], { cwd: worktree, stdout: "pipe", stderr: "pipe" });
-      if (coverageRun.exitCode !== 0) return { failure: `coverage-run-failed:${version}-${platform}` };
-      const coverageReport = JSON.parse(coverageRun.stdout.toString()) as { pairs: { report: { completeSettings: number; totalUiSettings: number } }[] };
-      for (const pair of coverageReport.pairs) {
-        coverage.push({ version, platform, complete: pair.report.completeSettings, total: pair.report.totalUiSettings });
-      }
-      const driftRun = Bun.spawnSync(["bun", "scripts/diff-upstream.ts", version, platform], { cwd: worktree, stdout: "pipe", stderr: "pipe" });
-      if (driftRun.exitCode !== 0) return { failure: `drift-run-failed:${version}-${platform}` };
-      const driftReport = JSON.parse(driftRun.stdout.toString()) as { pairs: { addedPaths: string[]; removedPaths: string[]; changedPaths: string[] }[] };
-      for (const pair of driftReport.pairs) {
-        drift.push({ version, platform, added: pair.addedPaths.length, removed: pair.removedPaths.length, changed: pair.changedPaths.length });
+  for (const platform of MATRIX_PLATFORMS) {
+    const batch = platform !== process.platform && versions.length === SUPPORT_WINDOW_SIZE;
+    const groups = batch ? [versions] : versions.map(version => [version]);
+    for (const group of groups) {
+      const parallel = availableParallelism() >= 4 && freemem() >= 3 * 1024 ** 3;
+      progress("semantic-matrix", parallel ? "coverage-and-drift" : "single-worker");
+      const run = (kind: "coverage" | "drift") => measureColumn(worktree, group, platform, deadlineMs, kind, coverage, drift);
+      if (parallel) {
+        // Do not dispose the tool root while a sibling still has it open, including on launch failure.
+        const results = await Promise.allSettled([run("coverage"), run("drift")]);
+        for (const result of results) {
+          if (result.status === "rejected") throw result.reason;
+          if (result.value) return { failure: result.value };
+        }
+      } else {
+        const failure = await run("coverage") ?? await run("drift");
+        if (failure) return { failure };
       }
     }
   }
-  return { coverage, drift };
+  // Column batches arrive platform-major. Restore version-major order without changing any reported key.
+  const order = (a: CoveragePair | DriftPair, b: CoveragePair | DriftPair) => versions.indexOf(a.version) - versions.indexOf(b.version);
+  return { coverage: coverage.sort(order), drift: drift.sort(order) };
 }
 
 /** Настройка доверенного реестра вызывающим кодом, не данными кандидата или переменными окружения. */
 export interface MeasurementEnvironmentOptions {
   readonly registry?: string;
   readonly deadlineMs?: number;
+  /** Optional parse reuse only. All Git, file, manifest and catalog checks still run. */
+  readonly previousPreflight?: SemanticPreflight;
 }
 export interface SemanticPreflight {
+  readonly acceptedSha: string;
+  readonly catalogProof: CatalogProof;
   readonly transition: ValidatedSupportTransition;
   readonly entries: readonly CatalogEntry[];
   readonly before: readonly CatalogEntry[];
@@ -548,61 +614,29 @@ export interface SemanticPreflight {
 
 /** Shared file/git-only gate: no dependency resolution, installation or candidate execution. */
 export async function semanticPreflight(
-  worktree: string, baseSha: string, candidateVersion: string,
+  worktree: string, baseSha: string, candidateVersion: string, previous?: SemanticPreflight,
 ): Promise<SemanticPreflight | { readonly failure: string }> {
-  // Reject changed measurement code before any dependency subprocess.
-  let measurementTouched: readonly string[];
   try {
-    measurementTouched = await measurementChanges(worktree, baseSha);
-  } catch (error) {
-    return { failure: error instanceof Error ? error.message : String(error) };
-  }
-  if (measurementTouched.length > 0) return { failure: `measurement-code-changed:${measurementTouched[0]}` };
-  // Манифест и lockfile проверяются там же: изменение зависимости расширяет исполняемый код не меньше,
-  // чем правка скрипта измерения.
-  let packageTouched: readonly string[];
-  try {
-    packageTouched = await packageChanges(worktree, baseSha, candidateVersion);
-  } catch (error) {
-    return { failure: error instanceof Error ? error.message : String(error) };
-  }
-  if (packageTouched.length > 0) return { failure: packageTouched[0]! };
-  let transition: ValidatedSupportTransition;
-  try { transition = await validatedSupportTransition(worktree,baseSha,candidateVersion); }
-  catch (error) { return { failure: error instanceof Error ? error.message : String(error) }; }
-  // Catalog/history validation also precedes every dependency subprocess.
-  // Каталог разбирается статически ДО первого подпроцесса измерения: файл каталога — данные, а не программа,
-  // и постороннее утверждение уровня модуля означало бы исполнение неизвестного кода при импорте. Отказ здесь
-  // дешевле и точнее отказа измерения и не зависит от того, какие пары хостов вообще поддержаны.
-  let entries: readonly CatalogEntry[];
-  let before: readonly CatalogEntry[];
-  try {
-    entries = await readCatalog(worktree);
-    before = readCatalogAtCommit(worktree, baseSha);
-  } catch (error) {
-    // Каталог с отсутствующим файлом, блобом или нераспознанной записью — отказ сбора, а не пустой каталог.
-    return { failure: error instanceof Error ? error.message : String(error) };
-  }
-  if (entries.length === 0) return { failure: "catalog-unreadable" };
-  if (before.length === 0) return { failure: "baseline-catalog-unreadable" };
-  // Source/platform/observation identities and historical translation bytes are separate invariants.
-  // Neither a new observation nor a reviewer approval authorizes rewriting an old translation.
-  {
-    const current = new Set(identitiesOf(entries));
-    const removed = identitiesOf(before).find(identity => !current.has(identity));
-    if (removed !== undefined) return { failure: `historical-identity-removed:${removed}` };
-    const translations = new Set(translationIdentitiesOf(entries));
-    const changed = translationIdentitiesOf(before).find(identity => !translations.has(identity));
-    if (changed !== undefined) return { failure: `historical-translation-changed:${changed}` };
-  }
-  const acceptedManifest = gitBytes(worktree, ["show", `${baseSha}:package.json`]);
-  if (acceptedManifest.code !== 0) return { failure: "package-baseline-unavailable" };
-  const accepted = JSON.parse(new TextDecoder().decode(acceptedManifest.stdout)) as Record<string, unknown>;
-  const aliasFailure = acceptedAliasesFailure(accepted, transition.base);
-  if (aliasFailure) return {failure:aliasFailure};
-  const approved = approvedDelta(accepted, JSON.parse(await Bun.file(`${worktree}/package.json`).text()), candidateVersion);
-  if ("failure" in approved) return approved;
-  return { transition, entries, before, acceptedManifest: new TextDecoder().decode(acceptedManifest.stdout), delta: approved.delta };
+    progress("semantic-preflight", "measurement-bytes");
+    const sha = baseCommit(worktree, baseSha);
+    const { accepted, changed } = await inspectMeasurement(worktree, sha, ["package.json", SUPPORTED_HOSTS]);
+    if (changed.length) return { failure: `measurement-code-changed:${changed[0]}` };
+    const pkg = await inspectPackage(worktree, accepted, candidateVersion);
+    if ("failure" in pkg) return { failure: pkg.failure };
+    progress("semantic-history", "baseline-bytes");
+    const transition = await validatedSupportTransition(worktree, sha, candidateVersion, pkg.base, previous?.transition);
+    const entries = await readCatalog(worktree);
+    const catalog = accepted.get(CATALOG_PATH);
+    if (!catalog) return { failure: `catalog-blob-missing:${baseSha}:ru-catalog.json` };
+    const before = catalogEntries(parseCatalogJSON(utf8.decode(catalog)));
+    if (!entries.length) return { failure: "catalog-unreadable" };
+    if (!before.length) return { failure: "baseline-catalog-unreadable" };
+    const catalogProof = checkedIdentities(entries, before);
+    if ("failure" in catalogProof) return catalogProof;
+    // Re-read the mutable input at the original final gate. Only the exact bytes already approved may pass.
+    if (!pkg.candidateManifest.equals(await Bun.file(join(worktree, "package.json")).bytes())) return { failure: "manifest-changed-during-preflight" };
+    return { acceptedSha: sha, transition, entries, before, catalogProof, acceptedManifest: pkg.acceptedManifest, delta: pkg.delta };
+  } catch (error) { return { failure: error instanceof Error ? error.message : String(error) }; }
 }
 
 /** Measure accepted code with the independently reconstructed approved graph. */
@@ -613,13 +647,13 @@ export async function collectSemanticEvidence(
 ): Promise<SemanticEvidence | { readonly failure: string }> {
   const deadlineMs = environment.deadlineMs ?? 120_000;
   if (!Number.isSafeInteger(deadlineMs) || deadlineMs <= 0) return { failure: "measurement-deadline-invalid" };
-  const preflight = await semanticPreflight(worktree, baseSha, candidateVersion);
+  const preflight = await semanticPreflight(worktree, baseSha, candidateVersion, environment.previousPreflight);
   if ("failure" in preflight) return preflight;
-  const { transition, entries, before, delta } = preflight;
+  const { transition, entries, before, delta, catalogProof } = preflight;
   const manifest = transition.after;
   const versions = manifest.versions.map(row => row.version);
   const prepared = await prepareToolRoot({
-    checkout: worktree, baseSha, root: join(tmpdir(), `omp-measurement-${randomUUID()}`),
+    checkout: worktree, baseSha: preflight.acceptedSha, root: join(tmpdir(), `omp-measurement-${randomUUID()}`),
     delta, deadlineMs, registry: environment.registry,
   });
   if ("failure" in prepared) return prepared;
@@ -638,13 +672,14 @@ export async function collectSemanticEvidence(
       let actual: BaselineSnapshot;
       try { actual = snapshotValue(exported.snapshot, candidateRow.version, platform); }
       catch { return { failure: `candidate-snapshot-source-mismatch:${candidateRow.version}-${platform}` }; }
-      if (canonicalJSON(actual) !== canonicalJSON(expected)) return { failure: `candidate-snapshot-source-mismatch:${candidateRow.version}-${platform}` };
+      // Both are schema-checked JSON snapshots. Compare all fields without sorting/serializing every subtree.
+      if (!Bun.deepEquals(actual, expected)) return { failure: `candidate-snapshot-source-mismatch:${candidateRow.version}-${platform}` };
     }
     const lock = lockVerdict(prepared.lock, await Bun.file(`${worktree}/bun.lock`).text(), Bun.version);
     if ("failure" in lock) return lock;
-    const measured = await collectCoverageAndDrift(prepared.root, versions);
+    const measured = await collectCoverageAndDrift(prepared.root, versions, deadlineMs);
     if ("failure" in measured) return measured;
-    const requirements = catalogDelta(entries,before,transition.afterSnapshots,transition.baseSnapshots);
+    const requirements = changedVariants(entries, before, transition.afterSnapshots, transition.baseSnapshots);
     if ("failure" in requirements) return requirements;
     const snapshots = transition.afterSnapshots;
     let markerPairs: SemanticEvidence["markerPairs"];
@@ -655,8 +690,8 @@ export async function collectSemanticEvidence(
       coverage: measured.coverage, drift: measured.drift,
       reviewRows: review ?? [], reviewRequired: requirements.variants.length > 0 || review !== undefined, changedPaths,
       changedCatalogVariants: requirements.variants,
-      identities: identitiesOf(entries), identitiesBefore: identitiesOf(before), markerPairs,
-      translationIdentities: translationIdentitiesOf(entries), translationIdentitiesBefore: translationIdentitiesOf(before),
+      identities: catalogProof.identities, identitiesBefore: catalogProof.identitiesBefore, markerPairs,
+      translationIdentities: catalogProof.translationIdentities, translationIdentitiesBefore: catalogProof.translationIdentitiesBefore,
     };
   } finally {
     await dispose(prepared.root);
@@ -668,37 +703,75 @@ export function catalogDelta(
   currentEntries: readonly CatalogEntry[], baseEntries: readonly CatalogEntry[],
   afterSnapshots: readonly BaselineSnapshot[], baseSnapshots: readonly BaselineSnapshot[],
 ): { readonly variants: SemanticEvidence["changedCatalogVariants"] } | { readonly failure: string } {
-  const identities = new Set(identitiesOf(currentEntries));
-  const removed = identitiesOf(baseEntries).find(identity => !identities.has(identity));
-  if (removed) return { failure: `historical-identity-removed:${removed}` };
-  const translations = new Set(translationIdentitiesOf(currentEntries));
-  const changed = translationIdentitiesOf(baseEntries).find(identity => !translations.has(identity));
-  if (changed) return { failure: `historical-translation-changed:${changed}` };
-  const observations = (snapshots: readonly BaselineSnapshot[]) => {
-    const result = new Map<string,Set<string>>();
-    for (const snapshot of snapshots) for (const [path,setting] of Object.entries(snapshot.settings)) {
-      const key = `${path}\0${setting.sourceHash}`;
-      const platforms = result.get(key) ?? new Set<string>();
-      platforms.add(snapshot.platform); result.set(key,platforms);
+  const proof = checkedIdentities(currentEntries, baseEntries);
+  if ("failure" in proof) return proof;
+  return changedVariants(currentEntries, baseEntries, afterSnapshots, baseSnapshots);
+}
+
+type CatalogProof = Pick<SemanticEvidence, "identities" | "identitiesBefore" | "translationIdentities" | "translationIdentitiesBefore">;
+
+function checkedIdentities(currentEntries: readonly CatalogEntry[], baseEntries: readonly CatalogEntry[]): CatalogProof | { failure: string } {
+  const identities = identitiesOf(currentEntries);
+  const identitiesBefore = identitiesOf(baseEntries);
+  const removed = missingIdentity(identities, identitiesBefore);
+  if (removed !== undefined) return { failure: `historical-identity-removed:${removed}` };
+  const translationIdentities = translationIdentitiesOf(currentEntries);
+  const translationIdentitiesBefore = translationIdentitiesOf(baseEntries);
+  const changed = missingIdentity(translationIdentities, translationIdentitiesBefore);
+  if (changed !== undefined) return { failure: `historical-translation-changed:${changed}` };
+  return { identities, identitiesBefore, translationIdentities, translationIdentitiesBefore };
+}
+
+/** Only for the sorted lists produced here, not untrusted proof arrays. Keep set semantics for duplicates. */
+function missingIdentity(current: readonly string[], before: readonly string[]): string | undefined {
+  let index = 0;
+  for (const identity of before) {
+    while (index < current.length && current[index]! < identity) index++;
+    if (current[index] !== identity) return identity;
+  }
+}
+function changedVariants(
+  currentEntries: readonly CatalogEntry[], baseEntries: readonly CatalogEntry[],
+  afterSnapshots: readonly BaselineSnapshot[], baseSnapshots: readonly BaselineSnapshot[],
+): { readonly variants: SemanticEvidence["changedCatalogVariants"] } | { readonly failure: string } {
+  // Shared objects came from a byte-verified intersection. Distinct objects with the same version still get scanned.
+  const old = new Set(baseSnapshots);
+  const active = new Set(afterSnapshots);
+  type Observations = { before: Set<string>; after: Set<string> };
+  const observations = new Map<string, Map<string, Observations>>();
+  function observe(snapshot: BaselineSnapshot, before: boolean, after: boolean) {
+    for (const path of Object.keys(snapshot.settings)) {
+      let sources = observations.get(path);
+      if (!sources) observations.set(path, sources = new Map());
+      const hash = snapshot.settings[path]!.sourceHash;
+      let seen = sources.get(hash);
+      if (!seen) sources.set(hash, seen = { before: new Set<string>(), after: new Set<string>() });
+      if (before) seen.before.add(snapshot.platform);
+      if (after) seen.after.add(snapshot.platform);
     }
-    return result;
-  };
-  const observed = observations(afterSnapshots);
-  const oldObserved = observations(baseSnapshots);
+  }
+  for (const snapshot of old) observe(snapshot, true, active.has(snapshot));
+  for (const snapshot of active) if (!old.has(snapshot)) observe(snapshot, false, true);
+  const previous = new Map<string, Set<SourcePlatform>>();
+  for (const entry of baseEntries) {
+    const key = `${entry.path}\0${entry.sourceHash}\0${entry.translationHash}`;
+    let platforms = previous.get(key);
+    if (!platforms) previous.set(key, platforms = new Set<SourcePlatform>());
+    for (const platform of entry.platforms) platforms.add(platform);
+  }
   const variants: {path:string;sourceHash:string;translationHash:string;platforms:readonly string[]}[] = [];
   for (const entry of currentEntries) {
     const key = `${entry.path}\0${entry.sourceHash}`;
-    const previous = baseEntries.filter(old => old.path === entry.path && old.sourceHash === entry.sourceHash && old.translationHash === entry.translationHash);
-    const platforms = [...(observed.get(key) ?? [])].filter(platform => entry.platforms.includes(platform as SourcePlatform)).sort();
-    const extended = entry.platforms.some(platform => !previous.some(old => old.platforms.includes(platform)))
-      || platforms.some(platform => !oldObserved.get(key)?.has(platform));
-    if (!previous.length || extended) {
-      if (!platforms.length) return { failure: `catalog-variant-without-baseline:${entry.path}:${entry.sourceHash}` };
-      if (platforms.join(",") !== [...entry.platforms].sort().join(",")) return { failure: `catalog-platform-mismatch:${entry.path}:${entry.sourceHash}` };
-      variants.push({path:entry.path,sourceHash:entry.sourceHash,translationHash:entry.translationHash,platforms});
-    }
+    const translated = previous.get(`${key}\0${entry.translationHash}`);
+    const observed = observations.get(entry.path)?.get(entry.sourceHash);
+    const extended = entry.platforms.some(platform => !translated?.has(platform) || (observed?.after.has(platform) && !observed.before.has(platform)));
+    if (translated && !extended) continue;
+    const platforms = [...(observed?.after ?? [])].filter(platform => entry.platforms.includes(platform as SourcePlatform)).sort();
+    if (!platforms.length) return { failure: `catalog-variant-without-baseline:${entry.path}:${entry.sourceHash}` };
+    if (platforms.join(",") !== [...entry.platforms].sort().join(",")) return { failure: `catalog-platform-mismatch:${entry.path}:${entry.sourceHash}` };
+    variants.push({ path: entry.path, sourceHash: entry.sourceHash, translationHash: entry.translationHash, platforms });
   }
-  return {variants};
+  return { variants };
 }
 
 /** File adapter: registry/active window arguments never narrow the historical source corpus. */
@@ -707,21 +780,16 @@ export async function changedCatalogRequirements(
 ): Promise<{ readonly variants: SemanticEvidence["changedCatalogVariants"] } | { readonly failure: string }> {
   try {
     const current = await readCatalog(worktree);
-    const before = readCatalogAtCommit(worktree,baseSha);
-    const afterManifest = validateSupportedHostsManifest(await Bun.file(join(worktree,SUPPORTED_HOSTS)).json());
-    const blob = gitBytes(worktree,["show",`${baseSha}:${SUPPORTED_HOSTS}`]);
-    if (blob.code !== 0) return {failure:"supported-hosts-baseline-unavailable"};
-    const baseManifest = validateSupportedHostsManifest(JSON.parse(new TextDecoder().decode(blob.stdout)));
-    const afterSnapshots: BaselineSnapshot[] = [];
-    const baseSnapshots: BaselineSnapshot[] = [];
-    for (const row of evidenceHosts(afterManifest)) for (const platform of row.platforms) {
-      afterSnapshots.push(snapshotValue(await Bun.file(join(worktree,snapshotPath(row.version,platform))).json(),row.version,platform));
-    }
-    for (const row of evidenceHosts(baseManifest)) for (const platform of row.platforms) {
-      const source = gitBytes(worktree,["show",`${baseSha}:${snapshotPath(row.version,platform)}`]);
-      if (source.code !== 0) return {failure:`baseline-missing:${row.version}-${platform}`};
-      baseSnapshots.push(snapshotValue(JSON.parse(new TextDecoder().decode(source.stdout)),row.version,platform));
-    }
-    return catalogDelta(current,before,afterSnapshots,baseSnapshots);
+    const sha = baseCommit(worktree, baseSha);
+    const accepted = readCommittedTree(worktree, sha, [CATALOG_PATH, SUPPORTED_HOSTS]);
+    const catalog = accepted.get(CATALOG_PATH);
+    if (!catalog) return { failure: `catalog-blob-missing:${baseSha}:ru-catalog.json` };
+    const before = catalogEntries(parseCatalogJSON(utf8.decode(catalog)));
+    const afterManifest = validateSupportedHostsManifest(await Bun.file(join(worktree, SUPPORTED_HOSTS)).json());
+    const support = accepted.get(SUPPORTED_HOSTS);
+    if (!support) return { failure: "supported-hosts-baseline-unavailable" };
+    const baseManifest = validateSupportedHostsManifest(JSON.parse(utf8.decode(support)));
+    const { afterSnapshots, baseSnapshots } = await readWorktreeHistory(worktree, sha, baseManifest, afterManifest);
+    return catalogDelta(current, before, afterSnapshots, baseSnapshots);
   } catch (error) { return {failure:error instanceof Error ? error.message : String(error)}; }
 }

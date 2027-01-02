@@ -1,11 +1,14 @@
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { availableParallelism, freemem, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import type { BaselineSnapshot } from "../../src/report";
 import { asRecord, parseStrictJSON } from "./json";
 import { parseCatalogJSON, CATALOG_PATH } from "./catalog";
-import { SNAPSHOT_PLATFORMS, SUPPORTED_HOSTS, snapshotPath, supportWindow, evidenceHosts, validateSupportedHostsManifest } from "./paths";
+import { SNAPSHOT_PLATFORMS, SUPPORTED_HOSTS, snapshotPath, supportWindow, validateSupportedHostsManifest } from "./paths";
+import { readCommittedBlobs, readCommittedHistory } from "./history";
+import { installFrozen } from "./dependency-cache";
+import { progress } from "./local-progress";
 import { compareVersions, secretFreeEnvironment } from "./policy";
 import { candidatePaths, git, validateBundle, validateCandidateTree, writeBundleManifest, type Candidate } from "./actions-bundle";
 import { verifyReleaseDocuments } from "./release-documents";
@@ -26,6 +29,9 @@ async function runTrustedCommand(cwd: string, args: readonly string[], timeout: 
   try {
     const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     if (code !== 0) {
+      if (process.env.OMP_LOCAL_ACCEPTED_SHA && (args[1] === "install" || args[1] === "scripts/upgrade-host.ts") &&
+          /\b(?:ENOTFOUND|EAI_AGAIN|ENETUNREACH|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ConnectionClosed|ConnectionRefused)\b/.test(stderr) &&
+          !/integrity|lockfile|certificate|unauthorized|forbidden/i.test(stderr)) throw new Error("registry-network-unavailable");
       if (!reportTail || process.env.OMP_LOCAL_ACCEPTED_SHA) throw new Error("trusted-command-failed");
       // A failure must be diagnosable. The raw tail goes to the job log, and a charset-safe form
       // rides in the error so the bounded outcome artifact keeps a usable reason instead of a bare
@@ -96,8 +102,15 @@ export async function prepareCandidate(checkout: string, output: string, candida
     worktree = await createCandidateWorktree(checkout, candidate.baseSha);
     stage = "install";
     diagnostic("candidate-prepare", { stage, result: "start" });
-    await runTrustedCommand(worktree, ["bun", "install", "--frozen-lockfile", "--ignore-scripts"], policy.deadlinesMs.verification, undefined, false);
+    progress("prepare-install", "frozen-dependencies");
+    const cwd = worktree;
+    await installFrozen(cwd, async () => {
+      const args = ["bun", "install", "--frozen-lockfile", "--ignore-scripts"];
+      if (process.env.OMP_LOCAL_CACHE_DIR) args.push("--backend=copyfile");
+      await runTrustedCommand(cwd, args, policy.deadlinesMs.verification, undefined, false);
+    });
     stage = "upgrade";
+    progress("prepare-upgrade", "registry-and-install");
     diagnostic("candidate-prepare", { stage, result: "start" });
     await runTrustedCommand(worktree, ["bun", "scripts/upgrade-host.ts", candidate.upstreamVersion], policy.deadlinesMs.verification, undefined, false);
     stage = "manifest";
@@ -111,17 +124,28 @@ export async function prepareCandidate(checkout: string, output: string, candida
     const target = supportWindow([...supported.versions.map(row => row.version), candidate.upstreamVersion]);
     if (!target.includes(candidate.upstreamVersion)) throw new Error("candidate-support-window-invalid");
     // A pinned registry can change with the date. Never pay to translate stale retained inputs.
-    const snapshotOutput = join(worktree, ".registry-snapshot.json");
-    for (const version of target) {
-      const retained = supported.versions.find(row => row.version === version);
-      for (const platform of platforms) {
-        stage = "export";
+    const jobs = target.flatMap(version => platforms.map(platform => ({ version, platform })));
+    for (let i = 0; i < jobs.length;) {
+      // Each export uses a private output file and process. Never remove the worktree
+      // while a sibling is writing; consume results in manifest order even on failure.
+      const width = availableParallelism() >= 4 && freemem() >= 3 * 1024 ** 3 ? 2 : 1;
+      const batch = jobs.slice(i, i + width);
+      stage = "export";
+      progress("prepare-export", width === 1 ? "single-worker" : "registry-pair");
+      const results = await Promise.allSettled(batch.map(async ({ version, platform }) => {
+        const output = join(cwd, `.registry-${version}-${platform}.json`);
         diagnostic("registry-export", { version, platform, result: "start" });
-        await runTrustedCommand(worktree, ["bun", "scripts/matrix-registry-worker.ts", hostAliasOf(version), version, platform, snapshotOutput], policy.deadlinesMs.verification, undefined, false);
+        await runTrustedCommand(cwd, ["bun", "scripts/matrix-registry-worker.ts", hostAliasOf(version), version, platform, output], policy.deadlinesMs.verification, undefined, false);
+        return { version, platform, output };
+      }));
+      for (const result of results) {
+        if (result.status === "rejected") { stage = "export"; throw result.reason; }
         stage = "snapshot";
-        const snapshot = snapshotValue(parseStrictJSON(await Bun.file(snapshotOutput).text()), version, platform);
-        await rm(snapshotOutput);
+        const { version, platform, output } = result.value;
+        const snapshot = snapshotValue(parseStrictJSON(await Bun.file(output).text()), version, platform);
+        await rm(output);
         const path = snapshotPath(version, platform);
+        const retained = supported.versions.find(row => row.version === version);
         if (retained) {
           const bytes = await Bun.file(join(checkout, path)).bytes();
           if (createHash("sha256").update(bytes).digest("hex") !== retained.baselines?.[platform]) throw new Error("retained-baseline-hash-mismatch");
@@ -129,13 +153,15 @@ export async function prepareCandidate(checkout: string, output: string, candida
           if (!Bun.deepEquals(snapshot, accepted)) throw new RetainedSourceDrift(version, platform);
           snapshots.push(accepted);
         } else {
-          await Bun.write(join(worktree, path), JSON.stringify(snapshot, null, 2) + "\n");
+          await Bun.write(join(cwd, path), JSON.stringify(snapshot, null, 2) + "\n");
           snapshots.push(snapshot);
         }
         diagnostic("registry-export", { version, platform, result: "success" });
       }
+      i += batch.length;
     }
     stage = "input";
+    progress("prepare-save");
     diagnostic("candidate-prepare", { stage, result: "start" });
     await Bun.write(join(output, "input.json"), JSON.stringify({ snapshots }) + "\n");
     stage = "save";
@@ -145,6 +171,7 @@ export async function prepareCandidate(checkout: string, output: string, candida
   } catch (error) {
     failed = true;
     diagnostic("candidate-prepare", { stage, result: "failure" });
+    if ((stage === "install" || stage === "upgrade") && error instanceof Error && error.message === "registry-network-unavailable") throw error;
     throw new PreparationError(stage, error);
   } finally {
     if (worktree) {
@@ -192,13 +219,15 @@ export async function completeSupport(worktree: string, candidate: Candidate): P
 }
 /** Байты артефакта обязаны совпасть с коммитом: манифест артефакта сверяет хэши, а не смысл файла. */
 export async function verifyCommittedArtifacts(checkout: string, root: string, candidate: Candidate, paths: readonly string[]): Promise<void> {
+  if (!candidate.headSha) throw new Error("candidate-head-missing");
+  const committed = readCommittedBlobs(checkout, candidate.headSha, paths);
   for (const path of paths) {
-    const committed = Bun.spawnSync(["git", "show", `${candidate.headSha}:${path}`], { cwd: checkout, stdout: "pipe", stderr: "pipe" });
     const artifact = Bun.file(join(root, "data", path));
-    if (committed.exitCode || !await artifact.exists() || !Buffer.from(committed.stdout).equals(Buffer.from(await artifact.arrayBuffer()))) throw new Error(`candidate-data-commit-mismatch:${path}`);
+    if (!await artifact.exists() || !committed.get(path)?.equals(await artifact.bytes())) throw new Error(`candidate-data-commit-mismatch:${path}`);
   }
 }
 export async function validatePublishedCandidate(checkout: string, root: string, policy: ControllerPolicy, registry?: string): Promise<Candidate> {
+  progress("validate-bundle");
   const candidate = await validateBundle(root);
   if (candidate.repository !== policy.repository) throw new Error("candidate-repository-mismatch");
   const paths = validateCandidateTree(checkout, root, candidate);
@@ -240,6 +269,7 @@ export async function validatePublishedCandidate(checkout: string, root: string,
     snapshotValue(parseStrictJSON(new TextDecoder().decode(bytes)), candidate.upstreamVersion, platform);
     if (addedAfter.baselines?.[platform] !== createHash("sha256").update(bytes).digest("hex")) throw new Error("candidate-baseline-hash-mismatch");
   }
+  progress("validate-measurement", "independent-install-and-export");
   const measurementCheckout = await createCandidateWorktree(checkout, candidate.headSha!);
   // A killed recovery must never leave node_modules or an unfinished measurement inside the sealed bundle.
   const measurementRoot = join(dirname(measurementCheckout), "trusted-measurement");
@@ -248,6 +278,25 @@ export async function validatePublishedCandidate(checkout: string, root: string,
   try {
     const lock = lockVerdict(prepared.lock, git(checkout, ["show", `${candidate.headSha}:bun.lock`]), Bun.version);
     if ("failure" in lock) throw new Error(lock.failure);
+    // A local runId is the admission time, not a hosted workflow ID. A restored
+    // candidate may cross a date boundary after its pre-translation registry export.
+    const admitted = new Date(Number(candidate.runId)), now = new Date();
+    if (process.env.OMP_LOCAL_ACCEPTED_SHA && (!(admitted <= now) || admitted.toDateString() !== now.toDateString() ||
+        admitted.toISOString().slice(0, 10) !== now.toISOString().slice(0, 10))) {
+      progress("validate-retained", "date-changed");
+      for (const row of supportedAfter.versions) {
+        if (row.version === candidate.upstreamVersion) continue;
+        for (const platform of row.platforms) {
+          const exported = await exportHostSnapshot({ root: prepared.root, alias: row.package, version: row.version, platform, lock: prepared.lock, deadlineMs: policy.deadlinesMs.verification });
+          if ("failure" in exported) throw new Error(exported.failure);
+          const bytes = await Bun.file(join(measurementCheckout, snapshotPath(row.version, platform))).bytes();
+          if (createHash("sha256").update(bytes).digest("hex") !== row.baselines?.[platform] ||
+              !Bun.deepEquals(snapshotValue(parseStrictJSON(new TextDecoder().decode(bytes)), row.version, platform), snapshotValue(exported.snapshot, row.version, platform))) {
+            throw new RetainedSourceDrift(row.version, platform);
+          }
+        }
+      }
+    }
     for (const platform of platforms) {
       diagnostic("native-export", { platform, result: "start" });
       const exported = await exportHostSnapshot({ root: prepared.root, alias: hostAliasOf(candidate.upstreamVersion), version: candidate.upstreamVersion, platform, lock: prepared.lock, deadlineMs: policy.deadlinesMs.verification });
@@ -266,10 +315,8 @@ export async function validatePublishedCandidate(checkout: string, root: string,
   if ([...evidence.changedPaths].sort().join("\0") !== [...paths].sort().join("\0") || evidence.candidateVersion !== candidate.upstreamVersion) throw new Error("candidate-verification-paths-mismatch");
   const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
   if (!same(evidence.identities, identitiesOf(currentEntries)) || !same(evidence.identitiesBefore, identitiesOf(baseEntries)) || !same(evidence.translationIdentities, translationIdentitiesOf(currentEntries)) || !same(evidence.translationIdentitiesBefore, translationIdentitiesOf(baseEntries))) throw new Error("candidate-semantic-identities-mismatch");
-  const snapshots: BaselineSnapshot[] = [];
-  for (const row of evidenceHosts(supportedAfter)) for (const platform of row.platforms) snapshots.push(snapshotValue(parseStrictJSON(git(checkout, ["show", `${candidate.headSha}:${snapshotPath(row.version, platform)}`])), row.version, platform));
-  const baseSnapshots: BaselineSnapshot[] = [];
-  for (const row of evidenceHosts(supportedBefore)) for (const platform of row.platforms) baseSnapshots.push(snapshotValue(parseStrictJSON(git(checkout, ["show", `${candidate.baseSha}:${snapshotPath(row.version, platform)}`])), row.version, platform));
+  progress("validate-history", "source-and-translation-provenance");
+  const { snapshots, baseSnapshots } = readCommittedHistory(checkout, candidate.headSha!, supportedAfter, candidate.baseSha, supportedBefore);
   if (!same(evidence.markerPairs, markerPairsOf(currentEntries, snapshots)) || !same(evidence.supportedVersions, versions)) throw new Error("candidate-semantic-source-mismatch");
   await verifyReleaseDocuments(checkout, candidate, versions, evidence.coverage);
   const requirements = catalogDelta(currentEntries, baseEntries, snapshots, baseSnapshots);

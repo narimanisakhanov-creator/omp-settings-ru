@@ -612,7 +612,17 @@ test("candidate proof carries README, CHANGELOG and report as the exact commit d
   const digest = (path: string) => createHash("sha256").update(fixtureGit(repo, ["show", `${headSha}:${path}`]) + "\n").digest("hex");
   await writeFile(join(artifact, "proof.json"), JSON.stringify({ baseSha, upstreamVersion: UPSTREAM, releaseVersion: "0.6.0", semanticReview: "disabled", nativeSmoke: "passed", catalogSha256: digest("src/translations/ru-catalog.json"), manifestSha256: digest("src/translations/variant-review.json"), semantic: evidence }, null, 2) + "\n");
   await writeBundleManifest(artifact, { ...candidate, headSha });
-  const published = await validatePublishedCandidate(repo, artifact, policy, fixture.registry); expect(published.headSha).toBe(headSha);
+  // Simulate a resumed local candidate from a previous day. It must also export
+  // the retained host from the independent root, not just the new host.
+  const anchor = process.env.OMP_LOCAL_ACCEPTED_SHA;
+  process.env.OMP_LOCAL_ACCEPTED_SHA = baseSha;
+  let published: Candidate;
+  try {
+    published = await validatePublishedCandidate(repo, artifact, policy, fixture.registry);
+    expect(published.headSha).toBe(headSha);
+  } finally {
+    if (anchor === undefined) delete process.env.OMP_LOCAL_ACCEPTED_SHA; else process.env.OMP_LOCAL_ACCEPTED_SHA = anchor;
+  }
   // Publication must tolerate a briefly invisible ref without repeating the push or weakening guards.
   const bare = join(root, "origin.git"); git(root, "init", "--bare", bare); git(repo, "remote", "add", "origin", bare);
   const previousId = process.env.GITHUB_RUN_ID, previousAttempt = process.env.GITHUB_RUN_ATTEMPT;

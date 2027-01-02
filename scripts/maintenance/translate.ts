@@ -3,26 +3,37 @@ import type { LocalePack, OptionTranslation, SourcePlatform, SourceVariant } fro
 import { descriptionTemplates } from "../../src/source-templates";
 import { matchingTemplate } from "../../src/source";
 import { markers, missingMarkers } from "./semantic";
-import { ModelRequestError, type ModelJSONResponse, type ModelMessage } from "./model";
+import { ModelRequestError, type ModelJSONResponse, type ModelMessage, type ModelReservation } from "./model";
 import { translationFieldsHash } from "./catalog";
 
-export interface TranslationInput {
+export type TranslationInput = {
   readonly candidateVersion: string;
   readonly snapshots: readonly BaselineSnapshot[];
   readonly catalog: LocalePack;
+  readonly onAccepted?: (messages: readonly ModelMessage[], response: ModelJSONResponse) => Promise<void>;
+} & ({
+  readonly progress?: undefined;
   readonly request: (messages: readonly ModelMessage[]) => Promise<ModelJSONResponse>;
-  readonly progress?: {
-    read(path: string, sourceHash: string): { failures: number; accepted?: unknown } | undefined;
+} | {
+  readonly progress: {
+    read(path: string, sourceHash: string): { failures: number; accepted?: unknown; migrate?: boolean } | undefined;
+    migrate(rows: readonly Migration[]): void;
+    begin(path: string, sourceHash: string, failures: number): void;
     save(path: string, sourceHash: string, failures: number, accepted?: TranslationBody): void;
   };
-  readonly onAccepted?: (messages: readonly ModelMessage[], response: ModelJSONResponse) => Promise<void>;
-}
+  readonly request: (messages: readonly ModelMessage[], reservation: ModelReservation) => Promise<ModelJSONResponse>;
+});
 export interface TranslationResult {
   readonly catalog: LocalePack;
 }
 
 type Source = BaselineSnapshot["settings"][string];
 type TranslationBody = { readonly label: string; readonly description: string; readonly warning?: string; readonly options?: Readonly<Record<string, OptionTranslation>> };
+type Migration = { path: string; sourceHash: string; failures: number; accepted: TranslationBody };
+type SourceIdentity = {
+  path: string; sourceHash: string; source: Source; platforms: Set<SourcePlatform>; versions: Set<string>;
+  previous?: SourceVariant; body?: TranslationBody; failures?: number;
+};
 const GLOSSARY_URL = new URL("../../docs/glossary.md", import.meta.url);
 const PLATFORMS: readonly SourcePlatform[] = ["darwin", "linux", "win32"];
 const TECHNICAL_LITERAL = /`{3,}|(?<!`)``(?:[^`]|`(?!`))+``(?!`)|`{2}|(?<!`)`[^`]+`(?!`)|\b\d+(?:\.\d+)?[A-Za-z]*\b|(?<![A-Za-z0-9])--?[A-Za-z0-9][A-Za-z0-9-]*|(?:\.{1,2}\/|\/)[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_./-]*[A-Za-z0-9_/-])?|\b[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]*[A-Za-z0-9_/-]|\b[A-Z][A-Z0-9_]{2,}\b/g;
@@ -65,8 +76,8 @@ const reviewedTranslations = new Map<string, Readonly<Record<string, Translation
   }],
 ]);
 
-function sourceIdentities(snapshots: readonly BaselineSnapshot[]): Map<string, { path: string; sourceHash: string; source: Source; platforms: Set<SourcePlatform>; versions: Set<string> }> {
-  const found = new Map<string, { path: string; sourceHash: string; source: Source; platforms: Set<SourcePlatform>; versions: Set<string> }>();
+function sourceIdentities(snapshots: readonly BaselineSnapshot[]): Map<string, SourceIdentity> {
+  const found = new Map<string, SourceIdentity>();
   for (const snapshot of snapshots) for (const [path, source] of Object.entries(snapshot.settings)) {
     const key = identityKey(path, source.sourceHash);
     const item = found.get(key) ?? { path, sourceHash: source.sourceHash, source, platforms: new Set<SourcePlatform>(), versions: new Set<string>() };
@@ -150,18 +161,54 @@ function reviewMessages(path: string, source: Source, body: TranslationBody, glo
   ];
 }
 
-async function requestTranslation(input: TranslationInput, path: string, source: Source, original: ModelMessage[]): Promise<TranslationBody> {
-  const cached = input.progress?.read(path, source.sourceHash);
-  // Recheck the exact schema and technical literals. A corrupt row never triggers a paid replacement.
-  if (cached?.accepted !== undefined) return strictBody(cached.accepted, source, path);
-  let failures = cached?.failures ?? 0;
+// Validate the full live selection before the first copy or HTTP dispatch. A
+// rejected final entry must not partially migrate or charge for an earlier miss.
+function prepareTranslations(input: TranslationInput, items: readonly SourceIdentity[]): void {
+  let migrations: Migration[] | undefined;
+  for (const item of items) {
+    const {path, sourceHash, source} = item;
+    const previous = existing(input.catalog, path, sourceHash);
+    if (previous) {
+      item.previous = previous;
+      for (const platform of item.platforms) {
+        if (previous.platforms.includes(platform)) continue;
+        strictBody({ label: previous.label, description: previous.description,
+          ...(previous.warning === undefined ? {} : { warning: previous.warning }),
+          ...(previous.options === undefined ? {} : { options: previous.options }) }, source, path);
+        break;
+      }
+      continue;
+    }
+    const reviewed = reviewedTranslations.get(sourceHash);
+    if (reviewed && Object.hasOwn(reviewed, path)) {
+      item.body = strictBody(reviewed[path], source, path);
+      continue;
+    }
+    const cached = input.progress?.read(path, sourceHash);
+    if (!cached) continue;
+    item.failures = cached.failures;
+    if (cached.accepted === undefined) continue;
+    item.body = strictBody(cached.accepted, source, path);
+    if (cached.migrate) (migrations ??= []).push({path, sourceHash, failures: cached.failures, accepted: item.body});
+  }
+  if (migrations) input.progress!.migrate(migrations);
+}
+
+async function requestTranslation(input: TranslationInput, path: string, source: Source, original: ModelMessage[], failures = 0): Promise<TranslationBody> {
   if (failures >= MAX_TRANSLATION_ATTEMPTS) throw new Error("translation-attempts-exhausted");
   let messages = original;
+  // The client reserves each actual dispatch, not a logical request that may
+  // never pass preflight. A lost response or failed save must not release it.
+  const progress = input.progress;
+  const reservation = progress && {
+    begin: () => progress.begin(path, source.sourceHash, failures),
+    reject: () => progress.save(path, source.sourceHash, failures),
+  };
   for (;;) {
     let translated: ModelJSONResponse;
     let body: TranslationBody;
     try {
-      translated = await input.request(messages);
+      translated = input.progress ? await input.request(messages, reservation!) : await input.request(messages);
       body = strictBody(translated.value, source, path);
     } catch (error) {
       const mismatch = error instanceof ModelRequestError && error.code === "model-content-invalid-json"
@@ -186,33 +233,26 @@ async function requestTranslation(input: TranslationInput, path: string, source:
 
 export async function translateCandidate(input: TranslationInput): Promise<TranslationResult> {
   if (!input.candidateVersion) throw new Error("translation-input-invalid");
-  const identities = sourceIdentities(input.snapshots);
+  const items = [...sourceIdentities(input.snapshots).values()].sort((left, right) => left.path.localeCompare(right.path) || left.sourceHash.localeCompare(right.sourceHash));
   const glossary = await Bun.file(GLOSSARY_URL).text();
+  prepareTranslations(input, items);
   const settings: Record<string, { variants: SourceVariant[] }> = {};
   for (const [path, setting] of Object.entries(input.catalog.settings)) settings[path] = { variants: setting.variants.map(variant => ({ ...variant, platforms: [...variant.platforms], observedIn: [...variant.observedIn] })) };
-  for (const item of [...identities.values()].sort((left, right) => left.path.localeCompare(right.path) || left.sourceHash.localeCompare(right.sourceHash))) {
+  for (const item of items) {
     const platforms = [...item.platforms].sort() as SourcePlatform[];
-    const previous = existing(input.catalog, item.path, item.sourceHash);
-    const priorPathVariant = input.catalog.settings[item.path]?.variants.find(candidate => candidate.sourceHash !== item.sourceHash);
+    const previous = item.previous;
     const observedIn = [...new Set([...(previous?.observedIn ?? []), ...item.versions])].sort();
-    const previousPlatforms = new Set(previous?.platforms ?? []);
-    const changed = !previous || platforms.some(platform => !previousPlatforms.has(platform));
     let variant = previous;
-    let body: TranslationBody | undefined;
     if (!previous) {
-      const reviewed = reviewedTranslations.get(item.sourceHash);
-      if (reviewed && Object.hasOwn(reviewed, item.path)) {
-        body = strictBody(reviewed[item.path], item.source, item.path);
-      } else {
-        body = await requestTranslation(input, item.path, item.source, translationMessages(item.path, item.source, glossary, priorPathVariant));
+      let body = item.body;
+      if (!body) {
+        const priorPathVariant = input.catalog.settings[item.path]?.variants.find(candidate => candidate.sourceHash !== item.sourceHash);
+        body = await requestTranslation(input, item.path, item.source, translationMessages(item.path, item.source, glossary, priorPathVariant), item.failures);
       }
       // Provenance is stamped only when a reviewed edition actually matches the live text; an unmatched
       // rewording keeps its raw identity and is translated without live hint substitution.
       const descriptionSource = matchingTemplate(item.source.description, descriptionTemplates[item.path]);
       variant = { sourceHash: item.sourceHash, label: body.label, description: body.description, ...(body.warning === undefined ? {} : { warning: body.warning }), ...(descriptionSource === undefined ? {} : { descriptionSource }), ...(body.options === undefined ? {} : { options: body.options }), platforms, observedIn };
-    } else if (changed) {
-      body = { label: previous.label!, description: previous.description!, ...(previous.warning === undefined ? {} : { warning: previous.warning }), ...(previous.options === undefined ? {} : { options: previous.options }) };
-      strictBody(body, item.source, item.path);
     }
     if (!variant) throw new Error(`translation-missing:${item.path}`);
     settings[item.path] ??= { variants: [] };

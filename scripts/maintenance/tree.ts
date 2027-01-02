@@ -3,6 +3,7 @@ import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ControllerPolicy } from "./contracts";
+import { secretFreeEnvironment } from "./policy";
 
 /**
  * Работа с рабочим деревом исполнителя.
@@ -28,7 +29,7 @@ export interface PathPlan {
 }
 
 function run(args: readonly string[], cwd: string): { code: number; stdout: string; stderr: string } {
-  const child = Bun.spawnSync([...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawnSync([...args], { cwd, env: secretFreeEnvironment(), stdout: "pipe", stderr: "pipe" });
   return { code: child.exitCode, stdout: child.stdout.toString(), stderr: child.stderr.toString() };
 }
 
@@ -144,7 +145,7 @@ export function assertCleanWorktree(worktree: string): void {
  */
 export function intendedTree(worktree: string, baseSha: string, approved: readonly string[]): string {
   const indexFile = join(tmpdir(), `maint-index-${randomUUID()}`);
-  const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+  const env = { ...secretFreeEnvironment(), GIT_INDEX_FILE: indexFile };
   try {
     const read = runEnv(["read-tree", baseSha], worktree, env);
     if (read.code !== 0) throw new Error("index-seed-refused");
@@ -175,7 +176,7 @@ export function commitApproved(
   const oldHead = currentHead(worktree);
   if (oldHead !== baseSha) throw new Error("head-not-at-base");
   const indexFile = join(tmpdir(), `maint-index-${randomUUID()}`);
-  const env = { ...process.env, GIT_INDEX_FILE: indexFile };
+  const env = { ...secretFreeEnvironment(), GIT_INDEX_FILE: indexFile };
   try {
     const read = runEnv(["read-tree", baseSha], worktree, env);
     if (read.code !== 0) throw new Error("index-seed-refused");

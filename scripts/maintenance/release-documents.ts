@@ -1,5 +1,7 @@
-import { git, gitFile, type Candidate } from "./actions-bundle";
-import { readCatalog, readCatalogAtCommit, type CoveragePair } from "./semantic";
+import type { Candidate } from "./actions-bundle";
+import { CATALOG_PATH, parseCatalogJSON } from "./catalog";
+import { readCommittedBlobs, readCommittedTree } from "./history";
+import { catalogEntries, readCatalog, type CoveragePair } from "./semantic";
 import { buildReleaseDocuments, type ReleaseDocuments } from "./release-content";
 import { snapshotValue } from "./snapshots";
 import { SNAPSHOT_PLATFORMS, snapshotPath } from "./paths";
@@ -24,12 +26,15 @@ export function pinnedHostVersion(manifest: unknown): string {
 
 /** Снимки одной версии из коммита: снимок проходит ту же проверку идентичности, что и данные кандидата. */
 export function snapshotsAtCommit(worktree: string, sha: string, version: string): BaselineSnapshot[] {
+  const paths = SNAPSHOT_PLATFORMS.map(platform => snapshotPath(version, platform));
+  return committedSnapshots(readCommittedTree(worktree, sha, paths), version);
+}
+
+function committedSnapshots(files: ReadonlyMap<string, Buffer>, version: string): BaselineSnapshot[] {
   return SNAPSHOT_PLATFORMS.map(platform => {
-    const path = snapshotPath(version, platform);
-    let text: string;
-    try { text = gitFile(worktree, sha, path); }
-    catch { throw new Error(`release-content-invalid:snapshot-missing:${version}-${platform}`); }
-    return snapshotValue(parseStrictJSON(text), version, platform);
+    const bytes = files.get(snapshotPath(version, platform));
+    if (!bytes) throw new Error(`release-content-invalid:snapshot-missing:${version}-${platform}`);
+    return snapshotValue(parseStrictJSON(bytes.toString()), version, platform);
   });
 }
 
@@ -71,24 +76,35 @@ export interface ReleaseDocumentsInput {
  * прошли семантическую проверку; повторного измерения здесь нет.
  */
 export async function trustedReleaseDocuments(input: ReleaseDocumentsInput): Promise<ReleaseDocuments> {
+  return (await releaseFromFiles(input, false)).documents;
+}
+
+/** The caller supplies no reusable bytes. Only this invocation may share the verified head batch. */
+async function releaseFromFiles(input: ReleaseDocumentsInput, verify: boolean) {
   const { candidate, versions, coverage, source } = input;
-  const previousHostVersion = pinnedHostVersion(parseStrictJSON(git(source.worktree, ["show", `${candidate.baseSha}:package.json`])));
-  return buildReleaseDocuments({
+  const base = readCommittedBlobs(source.worktree, candidate.baseSha, ["package.json", CATALOG_PATH, "README.md", "CHANGELOG.md"]);
+  const previousHostVersion = pinnedHostVersion(parseStrictJSON(base.get("package.json")!.toString().trim()));
+  const head = source.kind === "commit" ? readCommittedTree(source.worktree, source.sha, [
+    CATALOG_PATH, ...SNAPSHOT_PLATFORMS.map(platform => snapshotPath(candidate.upstreamVersion, platform)),
+    ...(verify ? RELEASE_DOCUMENTS : []),
+  ]) : undefined;
+  if (head && !head.has(CATALOG_PATH)) throw new Error(`catalog-blob-missing:${candidate.headSha}:ru-catalog.json`);
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const documents = buildReleaseDocuments({
     releaseVersion: candidate.releaseVersion,
     previousHostVersion,
     upstreamVersion: candidate.upstreamVersion,
     versions,
-    before: readCatalogAtCommit(source.worktree, candidate.baseSha),
-    after: source.kind === "worktree" ? await readCatalog(source.worktree) : readCatalogAtCommit(source.worktree, source.sha),
+    before: catalogEntries(parseCatalogJSON(decoder.decode(base.get(CATALOG_PATH)!))),
+    after: head ? catalogEntries(parseCatalogJSON(decoder.decode(head.get(CATALOG_PATH)!))) : await readCatalog(source.worktree),
     previousSnapshots: snapshotsAtCommit(source.worktree, candidate.baseSha, previousHostVersion),
-    currentSnapshots: source.kind === "worktree"
-      ? await snapshotsInTree(source.worktree, candidate.upstreamVersion)
-      : snapshotsAtCommit(source.worktree, source.sha, candidate.upstreamVersion),
+    currentSnapshots: head ? committedSnapshots(head, candidate.upstreamVersion) : await snapshotsInTree(source.worktree, candidate.upstreamVersion),
     coverage,
   }, {
-    readme: gitFile(source.worktree, candidate.baseSha, "README.md"),
-    changelog: gitFile(source.worktree, candidate.baseSha, "CHANGELOG.md"),
+    readme: base.get("README.md")!.toString(),
+    changelog: base.get("CHANGELOG.md")!.toString(),
   });
+  return { documents, head };
 }
 
 /** Документы выпуска: единственный список, по которому идёт сверка байтов коммита. */
@@ -105,10 +121,10 @@ export async function verifyReleaseDocuments(
   checkout: string, candidate: Candidate, versions: readonly string[], coverage: readonly CoveragePair[],
 ): Promise<ReleaseDocuments> {
   if (!candidate.headSha) throw new Error("candidate-head-missing");
-  const documents = await trustedReleaseDocuments({ candidate, versions, coverage, source: { kind: "commit", worktree: checkout, sha: candidate.headSha } });
+  const { documents, head } = await releaseFromFiles({ candidate, versions, coverage, source: { kind: "commit", worktree: checkout, sha: candidate.headSha } }, true);
   const expected: Record<(typeof RELEASE_DOCUMENTS)[number], string> = { "README.md": documents.readme, "CHANGELOG.md": documents.changelog, "upgrade-report.md": documents.report };
   for (const path of RELEASE_DOCUMENTS) {
-    if (gitFile(checkout, candidate.headSha, path) !== expected[path]) throw new Error(`candidate-release-content-mismatch:${path}`);
+    if (!head?.get(path)?.equals(Buffer.from(expected[path]))) throw new Error(`candidate-release-content-mismatch:${path}`);
   }
   return documents;
 }

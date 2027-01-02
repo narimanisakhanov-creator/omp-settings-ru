@@ -89,7 +89,7 @@ export function validateCandidateTree(checkout: string, root: string, candidate:
   if (git(checkout, ["rev-list", "--parents", "-n", "1", candidate.headSha]) !== `${candidate.headSha} ${candidate.baseSha}`) throw new Error("candidate-parent-mismatch");
   if (git(checkout, ["log", "-1", "--format=%s", candidate.headSha]) !== `chore: support OMP ${candidate.upstreamVersion}`) throw new Error("candidate-message-mismatch");
   const paths = candidateDeltaPaths(checkout, candidate.baseSha, candidate.headSha, allowed);
-  const patch = Bun.spawnSync(["git", "diff", "--binary", "--full-index", "--no-renames", candidate.baseSha, candidate.headSha], { cwd: checkout, stdout: "pipe", stderr: "pipe" });
+  const patch = Bun.spawnSync(["git", "diff", "--binary", "--full-index", "--no-renames", candidate.baseSha, candidate.headSha], { cwd: checkout, env: secretFreeEnvironment(), stdout: "pipe", stderr: "pipe" });
   if (patch.exitCode || !Buffer.from(patch.stdout).equals(readFileSync(join(root, "candidate.patch")))) throw new Error("candidate-patch-mismatch");
   return paths;
 }

@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { chmod, lstat, mkdir, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -23,12 +24,13 @@ export interface UpdateOptions {
 
 async function inspectHost(executable: string): Promise<InstalledHost> {
   const path = Bun.which(executable) ?? resolve(executable);
-  const bytes = await readFile(path);
-  const child = Bun.spawn([path, "--version"], { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+  const digest = createHash("sha256");
+  for await (const chunk of createReadStream(path, { highWaterMark: 1024 * 1024 })) digest.update(chunk);
+  const child = Bun.spawn([path, "--version"], { stdout: "pipe", stderr: "ignore", timeout: 30_000 });
   const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
   const version = /^(?:omp(?: v|\/))?(\d+\.\d+\.\d+)\s*$/.exec(output.trim())?.[1];
   if (code !== 0 || !version || !["win32", "linux", "darwin"].includes(process.platform)) throw new Error("host-unverifiable");
-  return { version, platform: process.platform as InstalledHost["platform"], executableHash: createHash("sha256").update(bytes).digest("hex") };
+  return { version, platform: process.platform as InstalledHost["platform"], executableHash: digest.digest("hex") };
 }
 
 async function nativeCommand(executable: string, args: string[], cwd?: string) {
@@ -349,9 +351,7 @@ async function activatePackage(options: UpdateOptions, host: InstalledHost, entr
 export async function runUpdate(options: UpdateOptions): Promise<UpdateReceipt> {
   let previousPackageHash = "";
   const pending = (refusal: string): UpdateReceipt => ({ phase: "safe-pending", pin: options.pin, previousPackageHash, smokePassed: false, refusal });
-  let host: InstalledHost;
-  try { host = await inspectHost(options.executable); } catch { return pending("host-unavailable-or-unverifiable"); }
-  if (!options.pin.supportedPairs.some(pair => pair.hostVersion === host.version && pair.platform === host.platform)) return pending("host-pair-unsupported");
+  // Invalid release inputs must not cause a native executable to be read or started.
   const blocked = (refusal: string): UpdateReceipt => ({ phase: "blocked", pin: options.pin, previousPackageHash, smokePassed: false, refusal });
   const pin = options.pin;
   if (!/^\d+\.\d+\.\d+$/.test(pin.packageVersion) || pin.tag !== `v${pin.packageVersion}` || !/^[0-9a-f]{40}$/.test(pin.commitSha) || !Number.isSafeInteger(pin.assetId) || pin.assetId <= 0 || !/^[0-9a-f]{64}$/.test(pin.sha256)) return blocked("release-pin-invalid");
@@ -368,6 +368,9 @@ export async function runUpdate(options: UpdateOptions): Promise<UpdateReceipt> 
   try { manifest = JSON.parse(entries.get("package/package.json")!.toString()); } catch { return blocked("package-unsafe-manifest"); }
   const lifecycleNames = /^(?:preinstall|install|postinstall|prepare|prepublish|prepublishOnly|prepack|postpack)$/;
   if (manifest.name !== "omp-settings-ru" || manifest.version !== pin.packageVersion || manifest.scripts && Object.keys(manifest.scripts).some(name => lifecycleNames.test(name)) || manifest.dependencies || !manifest.omp?.extensions?.length || manifest.omp.extensions.some(path => !path.startsWith("./src/") || !entries.has(`package/${path.slice(2)}`))) return blocked("package-unsafe-manifest");
+  let host: InstalledHost;
+  try { host = await inspectHost(options.executable); } catch { return pending("host-unavailable-or-unverifiable"); }
+  if (!pin.supportedPairs.some(pair => pair.hostVersion === host.version && pair.platform === host.platform)) return pending("host-pair-unsupported");
   const help = await nativeCommand(options.executable, ["--help"]);
   const managerHelp = await nativeCommand(options.executable, ["plugin", "install", "--help"]);
   if (help.code !== 0 || !help.output.includes("--profile") || !help.output.includes("isolated profile")) return pending("profile-isolation-unverified");
@@ -440,11 +443,8 @@ export async function runUpdate(options: UpdateOptions): Promise<UpdateReceipt> 
   };
   const checks: { name: string; status: string }[] = JSON.parse(doctor.output || "[]");
   const health = doctor.code === 0 && checks.some(check => check.name === "plugin:omp-settings-ru" && check.status === "ok") && checks.every(check => check.status !== "error");
-  // The startup smoke boots a real host against identical staged bytes in a disposable
-  // profile. A single fresh-profile retry separates a transient host spawn failure from a
-  // genuinely broken package; a second failure still blocks activation.
-  let smokePassed = await startupSmoke(options, target, `omp-settings-ru-proof-${randomUUID()}`, stage);
-  if (!smokePassed) smokePassed = await startupSmoke(options, target, `omp-settings-ru-proof-${randomUUID()}`, stage);
+  // A second profile must never erase an observed compatibility or isolation refusal.
+  const smokePassed = await startupSmoke(options, target, `omp-settings-ru-proof-${randomUUID()}`, stage);
   await writeFile(join(options.stateDirectory, "verification.json"), JSON.stringify({ host, pin, profile, capabilities, managerHealthy: health, managerChecks: checks, sessionSmoke: smokePassed ? "observed-interactive-settings" : "unverified" }));
   if (!capabilities.installVerifiedPath || !health) return pending("isolated-manager-verification-failed");
   if (previousBytes && previousMetadata && previousEntries) {
