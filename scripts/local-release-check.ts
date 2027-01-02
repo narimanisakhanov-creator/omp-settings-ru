@@ -315,7 +315,7 @@ async function verify(checkout: string, staging: string, scratch: string, commit
       const args = [process.execPath, "install", "--frozen-lockfile", "--ignore-scripts"];
       if (process.env.OMP_LOCAL_CACHE_DIR) args.push("--backend=copyfile");
       await runTrusted(checkout, args, deadlines.verification, env);
-    });
+    }, alreadyVerified ? "restore-only" : "read-write");
   } catch { throw new Error("local-dependency-install-failed"); }
   cleanTree(checkout, commitSha, env, true);
   const pinned = await prepareHost(scratch, release.hostVersion);

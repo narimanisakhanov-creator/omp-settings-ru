@@ -76,6 +76,7 @@ test("workers with different TEMP share one install lock, including cold install
     expect(new TextDecoder().decode(value)).toContain("held");
     expect(run(second, contender, cache)).toEqual({ entered: false, value: "busy" });
     expect(() => install(second, cold, "fresh", cache)).toThrow("tools-install-busy");
+    expect(() => install(second, cold, "restore-cold", cache)).toThrow("tools-install-busy");
     expect(await readdir(cold)).not.toContain("node_modules");
     expect(owner.exitCode).toBeNull();
   } finally {
@@ -112,16 +113,18 @@ test("the install guard refuses a foreign database, hardlink or journal without 
   expect(run(root, probe)).toEqual({ entered: false });
   expect(await readFile(`${lock}-journal`, "utf8")).toBe("foreign");
 }));
-type Install = "fresh" | "must-hit" | "failed" | "mutate-lock" | "hardlink" | "junction";
+
+type Install = "fresh" | "must-hit" | "restore-cold" | "restore-hit" | "batch" | "failed" | "mutate-lock" | "hardlink" | "junction";
 function install(root: string, dir: string, action: Install, cache: string | undefined = join(root, "cache"), secret?: string): string | null {
   return run(root, `
     import { installFrozen } from ${JSON.stringify(moduleUrl)};
     import { linkSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
     import { join } from "node:path";
     const dir = ${JSON.stringify(dir)}, action = ${JSON.stringify(action)};
+    const mustHit = action === "must-hit" || action === "restore-hit";
     let called = false;
     const digest = await installFrozen(dir, async () => {
-      if (action === "must-hit") throw new Error("unexpected cold install");
+      if (mustHit) throw new Error("unexpected cold install");
       called = true;
       const target = join(dir, "node_modules/kit");
       mkdirSync(join(dir, "node_modules"));
@@ -135,13 +138,58 @@ function install(root: string, dir: string, action: Install, cache: string | und
       writeFileSync(join(target, "binary.node"), new Uint8Array([0, 3, 255, 0]));
       if (action === "failed") throw new Error("frozen install failed");
       if (action === "mutate-lock") writeFileSync(join(dir, "bun.lock"), "changed");
-      if (action === "hardlink") linkSync(join(dir, "package.json"), join(target, "alias"));
+      if (action === "batch" || action === "hardlink") {
+        for (let i = 39; i >= 0; i--) writeFileSync(join(target, "part-" + i), Buffer.alloc(i * 1031, i));
+        writeFileSync(join(target, "part-20-large"), Buffer.alloc(1048591, 237));
+        writeFileSync(join(target, "z-last"), "last authenticated file");
+      }
+      if (action === "hardlink") linkSync(join(dir, "package.json"), join(target, "zz-invalid"));
       if (action === "junction") symlinkSync(join(process.cwd(), "outside"), join(target, "alias"), "junction");
-    });
-    if (action !== "must-hit" && !called) throw new Error("unexpected cache hit");
+    }, action.startsWith("restore-") ? "restore-only" : undefined);
+    if (!mustHit && !called) throw new Error("unexpected cache hit");
     console.log(JSON.stringify(digest ?? null));
   `, cache, secret);
 }
+
+test("restore-only installs on a miss without publishing and still consumes a verified warm pack", () => withCacheRoot(async root => {
+  const cache = join(root, "cache");
+  await mkdir(cache);
+  const first = await checkout(root, "cold");
+  expect(install(root, first, "restore-cold")).toBeNull();
+  expect(await readFile(join(first, "node_modules/kit/cli.js"), "utf8")).toBe("#!/usr/bin/env bun\n");
+  expect(await cacheFiles(cache)).toEqual([]);
+  const digest = install(root, await checkout(root, "verify"), "fresh");
+  expect(digest).toMatch(/^[a-f0-9]{64}$/);
+  const warm = await checkout(root, "release");
+  expect(install(root, warm, "restore-hit")).toBe(digest);
+  expect(await readFile(join(warm, "node_modules/kit/binary.node"))).toEqual(Buffer.from([0, 3, 255, 0]));
+}));
+
+test("multiple batches preserve sibling order and reject a corrupt final file without publishing a partial restore", () => withCacheRoot(async root => {
+  const cache = join(root, "cache");
+  await mkdir(cache);
+  const digest = install(root, await checkout(root, "source"), "batch");
+  expect(digest).toMatch(/^[a-f0-9]{64}$/);
+  const restored = await checkout(root, "restored");
+  expect(install(root, restored, "restore-hit")).toBe(digest);
+  const target = join(restored, "node_modules/kit");
+  for (let i = 0; i < 40; i++) {
+    expect((await readFile(join(target, `part-${i}`))).equals(Buffer.alloc(i * 1031, i))).toBe(true);
+  }
+  expect((await readFile(join(target, "part-20-large"))).equals(Buffer.alloc(1048591, 237))).toBe(true);
+  const file = join(cache, (await cacheFiles(cache))[0]!);
+  const altered = await readFile(file);
+  const last = altered.indexOf("last authenticated file");
+  expect(last).toBeGreaterThan(1048591);
+  altered[last] = 0;
+  await writeFile(file, altered);
+  const retry = await checkout(root, "retry");
+  expect(install(root, retry, "restore-cold")).toBeNull();
+  expect((await readdir(retry)).sort()).toEqual(["bun.lock", "node_modules", "package.json"]);
+  expect(await readdir(join(retry, "node_modules/kit"))).not.toContain("z-last");
+  expect((await readFile(file)).equals(altered)).toBe(true);
+  expect(install(root, await checkout(root, "rebuilt"), "batch")).toBe(digest);
+}));
 
 test("a sealed frozen install survives another worker, without sharing writable files or losing modes, bytes or empty directories", () => withCacheRoot(async root => {
   await mkdir(join(root, "cache"));
@@ -234,7 +282,7 @@ test("an independent tool install may seed a matching checkout but never restore
     mkdirSync(join(tools, "node_modules/kit"), { recursive: true });
     writeFileSync(join(tools, "node_modules/kit/package.json"), '{"name":"kit","version":"1.0.0"}');
     writeFileSync(join(tools, "node_modules/kit/cli.js"), "independent");
-    publish();
+    await publish();
     measurementSeed(second, target, deadline);
     console.log(JSON.stringify({ different: !!different }));
   `, cache);
@@ -243,6 +291,29 @@ test("an independent tool install may seed a matching checkout but never restore
   await writeFile(join(tools, "node_modules/kit/cli.js"), "modified after publication");
   expect(install(root, target, "must-hit")).toMatch(/^[a-f0-9]{64}$/);
   expect(await readFile(join(target, "node_modules/kit/cli.js"), "utf8")).toBe("independent");
+}));
+
+test("a large tool installation cannot consume the measurement budget publishing a second pack", () => withCacheRoot(async root => {
+  const cache = join(root, "cache");
+  await mkdir(cache);
+  const tools = await checkout(root, "tools"), target = await checkout(root, "consumer");
+  const result = run(root, `
+    import { measurementSeed } from ${JSON.stringify(moduleUrl)};
+    import { mkdirSync, truncateSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    const tools = ${JSON.stringify(tools)};
+    const publish = measurementSeed(tools, ${JSON.stringify(target)}, Date.now() + 5000);
+    const dir = join(tools, "node_modules/kit");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "package.json"), '{"name":"kit","version":"1.0.0"}');
+    writeFileSync(join(dir, "large.node"), "");
+    truncateSync(join(dir, "large.node"), 64 * 1024 * 1024);
+    await publish();
+    console.log(JSON.stringify({ complete: true }));
+  `, cache);
+  expect(result.complete).toBe(true);
+  expect(await cacheFiles(cache)).toEqual([]);
+  expect(await readdir(target)).not.toContain("node_modules");
 }));
 
 test("the measured host receives no trusted-worker environment or cache location", () => withCacheRoot(async root => {

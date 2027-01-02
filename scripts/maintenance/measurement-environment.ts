@@ -603,7 +603,7 @@ export async function prepareToolRoot(input: {
       if (Date.now() >= deadline) return { failure: "measurement-deadline-exceeded" };
     }
     progress("measurement-hash", "verified");
-    publish?.();
+    await publish?.();
     if (Date.now() >= deadline) return { failure: "measurement-deadline-exceeded" };
     retained = true;
     return { ok: true, root, lock: expectation, hosts };

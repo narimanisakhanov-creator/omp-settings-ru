@@ -104,11 +104,13 @@ export async function prepareCandidate(checkout: string, output: string, candida
     diagnostic("candidate-prepare", { stage, result: "start" });
     progress("prepare-install", "frozen-dependencies");
     const cwd = worktree;
+    // The upgrade replaces this graph immediately. Reuse a verified previous release,
+    // but never spend the preparation deadline sealing a superseded installation.
     await installFrozen(cwd, async () => {
       const args = ["bun", "install", "--frozen-lockfile", "--ignore-scripts"];
       if (process.env.OMP_LOCAL_CACHE_DIR) args.push("--backend=copyfile");
       await runTrustedCommand(cwd, args, policy.deadlinesMs.verification, undefined, false);
-    });
+    }, "restore-only");
     stage = "upgrade";
     progress("prepare-upgrade", "registry-and-install");
     diagnostic("candidate-prepare", { stage, result: "start" });

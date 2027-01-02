@@ -3,6 +3,7 @@ import {
   chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readlinkSync,
   readSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync, type Stats,
 } from "node:fs";
+import { open } from "node:fs/promises";
 import { release } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { serializedInstall } from "./install-lock";
@@ -19,8 +20,15 @@ const MAX_INDEX = 32 * 1024 ** 2;
 const MAX_FILE = 256 * 1024 ** 2;
 const MAX_PACK = 4 * 1024 ** 3;
 const BLOCK = 1024 ** 2;
+const BATCH_FILES = 16;
+const REPORT_FILES = 10_000;
+const READ_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+// Measurement is not the pack builder for a release-sized graph. The package ceiling avoids
+// starting a walk at all; the other caps also cover a single unusually large registry package.
+const SEED = { packages: 64, entries: 1024, bytes: 32 * BLOCK, ms: 2000 };
 type Entry = [path: string, mode: number] | [path: string, mode: number, size: number, sha256: string] | [path: string, target: string];
-interface Snapshot { directory: string; file: string; key: string; required: string[] }
+interface Snapshot { directory: string; file: string; key: string; required: string[]; packageCount: number }
+interface Source { file: string; label: string; stat: Stats; start: number }
 
 function check(condition: unknown): asserts condition {
   if (!condition) throw new Error("dependency-cache-invalid");
@@ -54,18 +62,21 @@ function regular(path: string): Stats {
   return stat;
 }
 
+function checkOpened(stat: Stats, opened: Stats): void {
+  check(opened.isFile() && opened.nlink === 1 && opened.dev === stat.dev && opened.ino === stat.ino && opened.size === stat.size);
+}
+
 function openRegular(path: string, stat: Stats): number {
-  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  const fd = openSync(path, READ_FLAGS);
   try {
-    const opened = fstatSync(fd);
-    check(opened.isFile() && opened.nlink === 1 && opened.dev === stat.dev && opened.ino === stat.ino && opened.size === stat.size);
+    checkOpened(stat, fstatSync(fd));
     return fd;
   } catch (error) { closeSync(fd); throw error; }
 }
 
-function read(fd: number, size: number, position: number, into?: Buffer): Buffer {
+function read(fd: number, size: number, position: number): Buffer {
   check(Number.isSafeInteger(size) && size >= 0 && size <= MAX_FILE);
-  const bytes = into ?? Buffer.allocUnsafe(size);
+  const bytes = Buffer.allocUnsafe(size);
   for (let done = 0; done < size;) {
     const count = readSync(fd, bytes, done, size - done, position + done);
     check(count > 0);
@@ -114,12 +125,13 @@ function snapshot(cwd: string, expected?: Snapshot): Snapshot | undefined {
     }
     const required = Object.keys({ ...asRecord(pkg.dependencies), ...asRecord(pkg.devDependencies) });
     check(required.length && required.every(name => Object.hasOwn(packages, name)));
-    for (const row of Object.values(packages)) {
+    const rows = Object.values(packages);
+    for (const row of rows) {
       check(Array.isArray(row) && row.length === 4 && typeof row[0] === "string" &&
         /^(?:@[\w.-]+\/)?[\w.-]+@\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/.test(row[0]) && row[1] === "" && asRecord(row[2]) &&
         typeof row[3] === "string" && /^sha512-[A-Za-z0-9+/]{86}==$/.test(row[3]));
     }
-    return { directory: dir, file, key, required };
+    return { directory: dir, file, key, required, packageCount: rows.length };
   } catch { return; } // Invalid input or cache: the real frozen install remains authoritative.
 }
 
@@ -162,10 +174,12 @@ function prune(entry: Snapshot): void {
   } catch { progress("dependencies", "cleanup-skipped"); }
 }
 
-function save(cwd: string, entry: Snapshot, deadline = Infinity): string | undefined {
+async function save(cwd: string, entry: Snapshot, seedDeadline?: number): Promise<string | undefined> {
+  const deadline = seedDeadline ?? Infinity;
   let temp: string | undefined;
   try {
-    check(snapshot(cwd, entry));
+    progress("dependencies-save", seedDeadline === undefined ? "start" : "measurement");
+    check(Date.now() < deadline && snapshot(cwd, entry));
     const path = join(entry.directory, `${DOMAIN}-${randomUUID()}.tmp`);
     const fd = openSync(path, "wx", 0o600);
     temp = path;
@@ -179,46 +193,87 @@ function save(cwd: string, entry: Snapshot, deadline = Infinity): string | undef
         offset += written;
       }
     }
-    // A separate positioned write per tiny source file is particularly expensive on Windows.
-    // Read small files directly into the next block; large files bypass the buffer altogether.
+    // Windows spends most of a cold walk opening files. Overlap those opens, not writes:
+    // sibling files own disjoint slices of one block, and a larger file owns the block alone.
     const pending = Buffer.allocUnsafe(BLOCK);
-    let used = 0;
+    const batch: Source[] = [];
     const entries: Entry[] = [];
-    function walk(folder: string, prefix: string, directoryStat?: Stats) {
+    let used = 0, files = 0, visited = 0;
+    async function capture({ file, label, stat, start }: Source): Promise<Entry> {
+      const handle = await open(file, READ_FLAGS);
+      try {
+        checkOpened(stat, await handle.stat());
+        const hash = createHash("sha256");
+        for (let position = 0; position < stat.size;) {
+          check(Date.now() < deadline);
+          const bytes = pending.subarray(start, start + Math.min(BLOCK, stat.size - position));
+          for (let done = 0; done < bytes.length;) {
+            const { bytesRead } = await handle.read(bytes, done, bytes.length - done, position + done);
+            check(bytesRead > 0);
+            done += bytesRead;
+          }
+          hash.update(bytes);
+          if (stat.size > BLOCK) append(bytes);
+          position += bytes.length;
+        }
+        return [label, stat.mode & 0o777, stat.size, hash.digest("hex")];
+      } finally { await handle.close(); }
+    }
+    async function flush() {
+      // Preserve sorted traversal order even when reads finish out of order. Drain *all*
+      // handles before propagating a failure, closing the pack or reusing its buffer.
+      const results = await Promise.allSettled(batch.map(capture));
+      for (const result of results) {
+        if (result.status === "rejected") throw result.reason;
+        entries.push(result.value);
+        if (++files % REPORT_FILES === 0) progress("dependencies-save", `files-${files}`);
+      }
+      if (used <= BLOCK) append(pending.subarray(0, used));
+      batch.length = 0;
+      used = 0;
+    }
+    async function walk(folder: string, prefix: string, directoryStat?: Stats): Promise<void> {
       check(Date.now() < deadline);
       assertPlainDirectory(folder, directoryStat);
-      for (const name of readdirSync(folder).sort()) {
+      const names = readdirSync(folder);
+      if (seedDeadline !== undefined) {
+        visited += names.length;
+        check(visited <= SEED.entries);
+      }
+      for (const name of names.sort()) {
+        check(Date.now() < deadline);
         validateName(name);
         const file = join(folder, name), label = prefix + name;
         const stat = lstatSync(file);
+        if (stat.isFile()) {
+          if (stat.nlink !== 1) progress("dependencies", "hardlink-refused");
+          check(stat.nlink === 1 && Number.isSafeInteger(stat.size) && stat.size >= 0 && stat.size <= MAX_FILE);
+          if (seedDeadline !== undefined) check(offset + used + stat.size <= SEED.bytes);
+          if (batch.length && used + stat.size > BLOCK) await flush();
+          batch.push({ file, label, stat, start: used });
+          used += stat.size;
+          if (batch.length === BATCH_FILES || used >= BLOCK) await flush();
+          continue;
+        }
+        if (batch.length) await flush();
         if (stat.isSymbolicLink()) {
           if (process.platform === "win32") {
             progress("dependencies", "unsupported-link");
             throw new Error("dependency-cache-link");
           }
           entries.push([label, readlinkSync(file)]);
-        } else if (stat.isDirectory()) {
-          entries.push([label, stat.mode & 0o777]);
-          walk(file, `${label}/`, stat);
         } else {
-          if (stat.nlink !== 1) progress("dependencies", "hardlink-refused");
-          check(stat.isFile() && stat.nlink === 1);
-          if (used + stat.size > BLOCK) { append(pending.subarray(0, used)); used = 0; }
-          const slot = stat.size <= BLOCK ? pending.subarray(used, used + stat.size) : undefined;
-          const source = openRegular(file, stat);
-          let bytes: Buffer;
-          try { bytes = read(source, stat.size, 0, slot); }
-          finally { closeSync(source); }
-          entries.push([label, stat.mode & 0o777, stat.size, createHash("sha256").update(bytes).digest("hex")]);
-          if (slot) used += bytes.length;
-          else append(bytes);
+          check(stat.isDirectory());
+          entries.push([label, stat.mode & 0o777]);
+          await walk(file, `${label}/`, stat);
         }
       }
+      if (batch.length) await flush();
     }
     let digest: string;
     try {
-      walk(join(cwd, "node_modules"), "");
-      append(pending.subarray(0, used));
+      await walk(join(cwd, "node_modules"), "");
+      check(Date.now() < deadline);
       validateIndex(entries, entry.required);
       const index = Buffer.from(JSON.stringify(entries));
       check(index.length <= MAX_INDEX);
@@ -248,6 +303,7 @@ function restore(cwd: string, entry: Snapshot): string | undefined {
   let stage: string | undefined;
   try {
     const stat = regular(entry.file);
+    progress("dependencies-restore", "start");
     check(stat.size >= FOOTER && stat.size <= MAX_PACK);
     const fd = openRegular(entry.file, stat);
     try {
@@ -263,7 +319,7 @@ function restore(cwd: string, entry: Snapshot): string | undefined {
       const entries = JSON.parse(index.toString()) as Entry[];
       validateIndex(entries, entry.required);
       stage = mkdtempSync(join(cwd, ".frozen-"));
-      let offset = 0;
+      let offset = 0, files = 0;
       let block: Buffer = Buffer.alloc(0);
       for (const row of entries) {
         const [name, mode] = row;
@@ -278,6 +334,7 @@ function restore(cwd: string, entry: Snapshot): string | undefined {
           writeFileSync(path, bytes, { flag: "wx", mode });
           block = block.subarray(bytes.length);
           offset += bytes.length;
+          if (++files % REPORT_FILES === 0) progress("dependencies-restore", `files-${files}`);
         }
         if (process.platform !== "win32") chmodSync(path, mode);
       }
@@ -296,7 +353,9 @@ function restore(cwd: string, entry: Snapshot): string | undefined {
 
 /** The caller supplies a trusted, isolated Bun --frozen-lockfile --ignore-scripts --backend=copyfile.
  * A digest authorizes receipts only at this point, never after running code in the worktree. */
-export async function installFrozen(cwd: string, install: () => Promise<void>): Promise<string | undefined> {
+export async function installFrozen(
+  cwd: string, install: () => Promise<void>, mode: "restore-only" | "read-write" = "read-write",
+): Promise<string | undefined> {
   if (!process.env.OMP_LOCAL_CACHE_DIR) { await install(); return; }
   // Cache failures are misses; an unsafe destination is not a safe place to run Bun either.
   try { plainPath(cwd); } catch { throw new Error("dependency-install-not-clean"); }
@@ -315,8 +374,8 @@ export async function installFrozen(cwd: string, install: () => Promise<void>): 
     progress("dependencies", "busy");
     throw new Error("tools-install-busy");
   }
-  if (entry) {
-    const digest = save(cwd, entry);
+  if (entry && mode === "read-write") {
+    const digest = await save(cwd, entry);
     progress("dependencies", digest ? "saved" : "not-cached");
     return digest;
   }
@@ -324,12 +383,20 @@ export async function installFrozen(cwd: string, install: () => Promise<void>): 
 
 /** One-way only: never read dependency bodies into the independent tool root. Capture the
  * exact inputs before installing; publish only after the caller has verified all host pins. */
-export function measurementSeed(root: string, checkout: string, deadline: number): (() => void) | undefined {
+export function measurementSeed(root: string, checkout: string, deadline: number): (() => Promise<void>) | undefined {
   const entry = snapshot(root);
-  if (!entry) return;
+  if (!entry || !Number.isSafeInteger(deadline) || deadline <= Date.now()) return;
+  if (entry.packageCount > SEED.packages) { progress("measurement-seed", "large-graph"); return; }
   try {
     if (lstatSync(entry.file, { throwIfNoEntry: false }) || lstatSync(join(root, "node_modules"), { throwIfNoEntry: false }) ||
         !snapshot(checkout, entry)) return;
   } catch { return; }
-  return () => { progress("measurement-seed", save(root, entry, deadline) ? "saved" : "not-cached"); };
+  return async () => {
+    // Budget only after independent verification. Never spend the last half of the remaining
+    // measurement time on an optional seed. Existing worker and command deadlines still apply.
+    const now = Date.now();
+    const until = now + Math.min(SEED.ms, Math.floor((deadline - now) / 2));
+    const saved = until > now && await save(root, entry, until);
+    progress("measurement-seed", saved ? "saved" : "not-cached");
+  };
 }
